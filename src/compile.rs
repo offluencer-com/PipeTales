@@ -203,10 +203,40 @@ pub fn template_path(book: &Book) -> PathBuf {
     book.root.join(META).join("template.tex")
 }
 
+/// The part of a template that picks the font for LuaLaTeX/XeLaTeX/Tectonic.
+fn font_block(t: &str) -> Option<std::ops::Range<usize>> {
+    let start = t.find("  \\usepackage{fontspec}")?;
+    let end = start + t[start..].find("  \\newcommand{\\spaced}[1]{{\\spacedfont #1}}")?;
+    Some(start..end)
+}
+
+/// Templates made by Vwriter 0.1/0.2 looked fonts up by their system name,
+/// which fails without that font installed (for example with the built-in
+/// LaTeX on Windows: "Latin Modern Roman cannot be found"). Only that font
+/// part is replaced; any other change you made to the template stays.
+fn upgrade_font_block(t: &str) -> Option<String> {
+    let old = font_block(t)?;
+    let block = &t[old.clone()];
+    // made by 0.1/0.2 (name lookup), or by 0.2.1 before the double check
+    let outdated = block.contains("{\\def\\vwfont{Latin Modern Roman}")
+        || (block.contains("\\IfFileExists{EBGaramond-Regular.otf}") && !block.contains("\\vwgaramond"));
+    if !outdated {
+        return None;
+    }
+    let new = font_block(DEFAULT_TEMPLATE)?;
+    Some(format!("{}{}{}", &t[..old.start], &DEFAULT_TEMPLATE[new], &t[old.end..]))
+}
+
 pub fn full_document(book: &Book) -> String {
     let path = template_path(book);
     let template = match fs::read_to_string(&path) {
-        Ok(t) if t.contains("%%BODY%%") => t,
+        Ok(t) if t.contains("%%BODY%%") => match upgrade_font_block(&t) {
+            Some(new) => {
+                let _ = fs::write(&path, &new);
+                new
+            }
+            None => t,
+        },
         _ => {
             let _ = fs::create_dir_all(path.parent().unwrap_or(&book.root));
             let _ = fs::write(&path, DEFAULT_TEMPLATE);
@@ -419,6 +449,19 @@ pub fn open_pdf(path: &Path) -> Result<Option<std::process::Child>, String> {
 mod tests {
     use super::*;
     use crate::project;
+
+    #[test]
+    fn old_templates_get_a_font_block_that_always_works() {
+        for old in [include_str!("../tests/old-templates/0.1.tex"), include_str!("../tests/old-templates/0.2.tex")] {
+            let edited = old.replace("\\setstretch{1.15}", "\\setstretch{1.3}");
+            let new = upgrade_font_block(&edited).expect("old template is upgraded");
+            assert!(!new.contains("Latin Modern Roman"));
+            assert!(new.contains("\\IfFileExists{EBGaramond-Regular.otf}"));
+            assert!(new.contains("\\setstretch{1.3}"), "the user's own change stays");
+            assert_eq!(upgrade_font_block(&new), None, "upgraded only once");
+        }
+        assert_eq!(upgrade_font_block(DEFAULT_TEMPLATE), None);
+    }
 
     #[test]
     fn dashes_become_em_dash() {

@@ -18,14 +18,18 @@
   \newcommand{\spaced}[1]{\textls{#1}}
 \else
   \usepackage{fontspec}
-  % EB Garamond from the LaTeX package files (works in Vwriter's own LaTeX, Tectonic)
-  \def\vwopts{Extension=.otf,UprightFont=*-Regular,ItalicFont=*-Italic,BoldFont=*-Bold,BoldItalicFont=*-BoldItalic}
-  \IfFontExistsTF{Libron}{\def\vwfont{Libron}\def\vwopts{}}{%
-    \IfFontExistsTF{EBGaramond-Regular.otf}{\def\vwfont{EBGaramond}}{%
-      \IfFontExistsTF{EB Garamond}{\def\vwfont{EB Garamond}\def\vwopts{}}{\def\vwfont{Latin Modern Roman}\def\vwopts{}}}}
-  \edef\vwset{\noexpand\setmainfont{\vwfont}[\vwopts]%
-    \noexpand\newfontfamily\noexpand\spacedfont{\vwfont}[\vwopts,LetterSpace=9]}
-  \vwset
+  % Libron if installed, else EB Garamond from the LaTeX package files (looked up
+  % by file name: works in TeX Live, MiKTeX and Vwriter's own LaTeX), else Latin Modern.
+  \newcommand{\vwgaramond}{%
+    \setmainfont{EBGaramond}[Extension=.otf, UprightFont=*-Regular, ItalicFont=*-Italic,
+      BoldFont=*-Bold, BoldItalicFont=*-BoldItalic]%
+    \newfontfamily\spacedfont{EBGaramond}[Extension=.otf, UprightFont=*-Regular, LetterSpace=9]}
+  \IfFontExistsTF{Libron}{%
+    \setmainfont{Libron}%
+    \newfontfamily\spacedfont{Libron}[LetterSpace=9]%
+  }{\IfFontExistsTF{EBGaramond-Regular.otf}{\vwgaramond}{%
+    \IfFileExists{EBGaramond-Regular.otf}{\vwgaramond}{%
+      \newfontfamily\spacedfont{lmroman10-regular.otf}[LetterSpace=9]}}}
   \usepackage{microtype}
   \newcommand{\spaced}[1]{{\spacedfont #1}}
 \fi

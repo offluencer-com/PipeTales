@@ -1,0 +1,209 @@
+% Vwriter LaTeX template (based on the Metanoja main.tex).
+% A copy of this file lives in <book>/.vwriter/template.tex: edit that copy
+% to change the look of your PDF. Vwriter fills in title, author, date and the
+% book text where the marked lines are.
+\documentclass[12pt,openany]{book}
+
+% ------------------------------------------------
+% FONT
+% Libron with LuaLaTeX/XeLaTeX (EB Garamond if Libron is missing),
+% EB Garamond with pdfLaTeX
+% ------------------------------------------------
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[utf8]{inputenc}
+  \usepackage[T1]{fontenc}
+  \IfFileExists{ebgaramond.sty}{\usepackage{ebgaramond}}{}
+  \usepackage[letterspace=90]{microtype}
+  \newcommand{\spaced}[1]{\textls{#1}}
+\else
+  \usepackage{fontspec}
+  % EB Garamond from the LaTeX package files (works in Vwriter's own LaTeX, Tectonic)
+  \def\vwopts{Extension=.otf,UprightFont=*-Regular,ItalicFont=*-Italic,BoldFont=*-Bold,BoldItalicFont=*-BoldItalic}
+  \IfFontExistsTF{Libron}{\def\vwfont{Libron}\def\vwopts{}}{%
+    \IfFontExistsTF{EBGaramond-Regular.otf}{\def\vwfont{EBGaramond}}{%
+      \IfFontExistsTF{EB Garamond}{\def\vwfont{EB Garamond}\def\vwopts{}}{\def\vwfont{Latin Modern Roman}\def\vwopts{}}}}
+  \edef\vwset{\noexpand\setmainfont{\vwfont}[\vwopts]%
+    \noexpand\newfontfamily\noexpand\spacedfont{\vwfont}[\vwopts,LetterSpace=9]}
+  \vwset
+  \usepackage{microtype}
+  \newcommand{\spaced}[1]{{\spacedfont #1}}
+\fi
+
+% Serbian hyphenation: needs the texlive-langeuropean package installed
+% \usepackage[serbian]{babel}
+
+\usepackage{graphicx}
+\graphicspath{{../}}
+
+% ------------------------------------------------
+% PAGE SIZE
+% ------------------------------------------------
+
+\usepackage[
+    paperwidth=6in,
+    paperheight=9in,
+    inner=0.85in,
+    outer=0.7in,
+    top=0.9in,
+    bottom=0.85in,
+    headsep=0.25in,
+    footskip=0.4in
+]{geometry}
+
+% ------------------------------------------------
+% PARAGRAPHS AND LINE SPACING
+% ------------------------------------------------
+
+\setlength{\parindent}{1.5em}
+\setlength{\parskip}{0pt}
+
+\usepackage{setspace}
+\setstretch{1.15}
+
+% No single lines stranded at the top or bottom of a page
+\clubpenalty=10000
+\widowpenalty=10000
+
+% ------------------------------------------------
+% ORNAMENTS
+% ------------------------------------------------
+
+\usepackage{pgfornament}
+
+% ------------------------------------------------
+% CHAPTER TITLES
+% ------------------------------------------------
+
+\usepackage{titlesec}
+\setcounter{secnumdepth}{-1}
+
+\newcommand{\chaptertitle}[1]{%
+    \pgfornament[width=0.55cm]{6}\par
+    \vspace{14pt}
+    {\LARGE\spaced{\MakeUppercase{#1}}\par}
+    \vspace{8pt}
+    \pgfornament[width=3.4cm]{88}%
+}
+
+\titleformat{\chapter}
+    [display]
+    {\centering\normalfont}
+    {}
+    {0pt}
+    {\chaptertitle}
+
+\titlespacing*{\chapter}
+    {0pt}
+    {20pt}
+    {36pt}
+
+% ------------------------------------------------
+% TABLE OF CONTENTS
+% ------------------------------------------------
+
+\usepackage{titletoc}
+\renewcommand{\contentsname}{Sadržaj}
+
+\titlecontents{chapter}
+    [0pt]
+    {\addvspace{8pt}}
+    {}
+    {}
+    {\titlerule*[0.9pc]{.}\contentspage}
+
+% ------------------------------------------------
+% HEADERS AND PAGE NUMBERS
+% ------------------------------------------------
+
+\usepackage{fancyhdr}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[LE,RO]{\small\thepage}
+\renewcommand{\headrulewidth}{0pt}
+
+% Chapter-opening pages: no header, page number at the bottom
+\fancypagestyle{plain}{
+  \fancyhf{}
+  \fancyfoot[C]{\small\thepage}
+  \renewcommand{\headrulewidth}{0pt}
+}
+
+% ------------------------------------------------
+% SCENE BREAK
+% ------------------------------------------------
+
+\makeatletter
+\newcommand{\scenebreak}{%
+    \par
+    \vspace{1.1\baselineskip}
+    \begin{center}
+        \pgfornament[width=0.9cm]{11}\hspace{0.5em}%
+        \raisebox{0.05cm}{\pgfornament[width=0.22cm]{12}}\hspace{0.5em}%
+        \pgfornament[width=0.9cm]{14}
+    \end{center}
+    \vspace{1.1\baselineskip}
+    \par
+    \@afterindentfalse\@afterheading
+}
+\makeatother
+
+% ------------------------------------------------
+% DROP CAP
+% ------------------------------------------------
+
+\usepackage{lettrine}
+
+\newcommand{\dropcap}[2]{%
+    \lettrine[lines=3, lraise=0, loversize=0.15, nindent=0em]{#1}{#2}%
+}
+
+% ------------------------------------------------
+% BOOK INFORMATION AND TITLE PAGE
+% ------------------------------------------------
+
+\newcommand{\booktitle}{%%TITLE%%}
+\newcommand{\bookauthor}{%%AUTHOR%%}
+\newcommand{\bookdate}{%%DATE%%}
+
+\renewcommand{\maketitle}{%
+  \begin{titlepage}
+    \centering
+    \vspace*{\stretch{1}}
+    \pgfornament[width=4.2cm]{84}\par
+    \vspace{0.9cm}
+    {\fontsize{32}{38}\selectfont\spaced{\MakeUppercase{\booktitle}}\par}
+    \vspace{0.9cm}
+    \pgfornament[width=4.2cm,symmetry=h]{84}\par
+    \vspace{1.4cm}
+    {\large\spaced{\MakeUppercase{\bookauthor}}\par}
+    \vspace*{\stretch{1.6}}
+    {\small\itshape\bookdate\par}
+  \end{titlepage}
+}
+
+% -------------------------------------------------
+
+\begin{document}
+
+% -------------------------
+% FRONT MATTER
+% -------------------------
+
+\pagestyle{empty}
+
+\maketitle
+
+{\pagestyle{empty}\tableofcontents\thispagestyle{empty}\clearpage}
+
+% -------------------------
+% MAIN BOOK
+% -------------------------
+
+\pagenumbering{arabic}
+\setcounter{page}{1}
+\pagestyle{fancy}
+
+%%BODY%%
+\end{document}

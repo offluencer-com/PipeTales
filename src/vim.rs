@@ -620,6 +620,62 @@ impl Vim {
     }
 
     /// Text pasted from the system clipboard (Ctrl+V).
+    /// Mouse drag: select from `from` to `to` (Visual mode).
+    pub fn select(&mut self, buf: &mut Buffer, from: Pos, to: Pos) {
+        self.pending.clear();
+        self.want_x = None;
+        self.leave_insert(buf);
+        self.mode = Mode::Visual;
+        self.anchor = buf.clamp(from, false);
+        buf.cursor = buf.clamp(to, false);
+    }
+
+    /// Double click: select the word under `p`.
+    pub fn select_word(&mut self, buf: &mut Buffer, p: Pos) {
+        let p = buf.clamp(p, false);
+        let chars: Vec<char> = buf.line(p.line).chars().collect();
+        if chars.is_empty() {
+            return self.click(buf, p);
+        }
+        let is_word = |c: char| c.is_alphanumeric() || c == '\'' || c == '_';
+        let kind = is_word(chars[p.col]);
+        let mut a = p.col;
+        while a > 0 && is_word(chars[a - 1]) == kind && !chars[a - 1].is_whitespace() == !chars[p.col].is_whitespace() {
+            a -= 1;
+        }
+        let mut b = p.col;
+        while b + 1 < chars.len() && is_word(chars[b + 1]) == kind && !chars[b + 1].is_whitespace() == !chars[p.col].is_whitespace() {
+            b += 1;
+        }
+        self.select(buf, Pos::new(p.line, a), Pos::new(p.line, b));
+    }
+
+    /// Ends Insert mode like Esc does (keeps undo and `.` correct).
+    fn leave_insert(&mut self, buf: &mut Buffer) {
+        if self.mode == Mode::Insert {
+            buf.drop_checkpoint_if_unchanged();
+            if !self.replaying
+                && let Some(r) = self.recording.take()
+            {
+                self.last_change = r;
+            }
+        }
+    }
+
+    /// Ctrl+A: select the whole file.
+    pub fn select_all(&mut self, buf: &mut Buffer) {
+        self.leave_insert(buf);
+        self.pending.clear();
+        self.mode = Mode::VisualLine;
+        self.anchor = Pos::new(0, 0);
+        let last = buf.line_count() - 1;
+        buf.cursor = buf.clamp(Pos::new(last, buf.line_len(last)), false);
+    }
+
+    pub fn has_selection(&self) -> bool {
+        matches!(self.mode, Mode::Visual | Mode::VisualLine)
+    }
+
     pub fn paste_text(&mut self, buf: &mut Buffer, text: &str) {
         if text.is_empty() {
             return;
@@ -1656,7 +1712,7 @@ impl Vim {
                         self.last_search = Some((pat.clone(), backward));
                         match search(buf, buf.cursor, &pat, backward) {
                             Some(p) => buf.cursor = p,
-                            None => actions.push(Action::Message(format!("nije pronađeno: {pat}"))),
+                            None => actions.push(Action::Message(format!("not found: {pat}"))),
                         }
                     }
                 }
@@ -1668,8 +1724,8 @@ impl Vim {
 
     fn search_failed(&self, actions: &mut Vec<Action>) {
         let msg = match &self.last_search {
-            Some((pat, _)) => format!("nije pronađeno: {pat}"),
-            None => "nema prethodne pretrage".to_string(),
+            Some((pat, _)) => format!("not found: {pat}"),
+            None => "no previous search".to_string(),
         };
         actions.push(Action::Message(msg));
     }
@@ -1691,10 +1747,10 @@ impl Vim {
                 } else if let Some(rest) = cmd.strip_prefix("goal ") {
                     match rest.trim().parse::<u32>() {
                         Ok(g) => actions.push(Action::SetGoal(g)),
-                        Err(_) => actions.push(Action::Message("goal mora biti broj".into())),
+                        Err(_) => actions.push(Action::Message("the goal must be a number".into())),
                     }
                 } else {
-                    actions.push(Action::Message(format!("nepoznata komanda: {cmd}")));
+                    actions.push(Action::Message(format!("unknown command: {cmd}")));
                 }
             }
         }

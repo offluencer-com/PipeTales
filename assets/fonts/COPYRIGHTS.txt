@@ -1,0 +1,29 @@
+All bundled fonts are licensed under the SIL Open Font License 1.1.
+Copyright notices of each font follow, then the license text (assets/fonts/OFL.txt).
+
+== ebgaramond
+Copyright 2017 The EB Garamond Project Authors (https://github.com/octaviopardo/EBGaramond12)
+
+== literata
+Copyright 2017 The Literata Project Authors (https://github.com/googlefonts/literata)
+
+== ptserif
+Copyright (c) 2010, ParaType Ltd. (http://www.paratype.com/public),
+with Reserved Font Names "PT Sans", "PT Serif" and "ParaType".
+
+== oldstandardtt
+Copyright 2011 The Old Standard Project Authors (amkryukov@gmail.com)
+
+== spectral
+Copyright 2017 The Spectral Project Authors (https://github.com/productiontype/Spectral)
+
+== lora
+Copyright 2011 The Lora Project Authors (https://github.com/cyrealtype/Lora-Cyrillic), with Reserved Font Name "Lora".
+
+== ptsans
+Copyright (c) 2010, ParaType Ltd. (http://www.paratype.com/public),
+with Reserved Font Names "PT Sans" and "ParaType".
+
+== ibmplexmono
+Copyright © 2017 IBM Corp. with Reserved Font Name "Plex"
+

@@ -233,7 +233,7 @@ fn search_forward_backward_and_smartcase() {
     assert_eq!(run(t, "/Vorlju<CR>").1, Pos::new(1, 2));
     assert_eq!(run(t, "?hladno<CR>").1, Pos::new(1, 12));
     let (_, _, actions) = run_full(t, "/nema<CR>");
-    assert_eq!(actions, vec![Action::Message("nije pronađeno: nema".into())]);
+    assert_eq!(actions, vec![Action::Message("not found: nema".into())]);
 }
 
 #[test]
@@ -259,7 +259,7 @@ fn ex_commands() {
     assert_eq!(run_full("", ":w<CR>").2, vec![Action::Save]);
     assert_eq!(run_full("", ":wq<CR>").2, vec![Action::Save, Action::Quit]);
     assert_eq!(run_full("", ":goal 1500<CR>").2, vec![Action::SetGoal(1500)]);
-    assert_eq!(run_full("", ":xyz<CR>").2, vec![Action::Message("nepoznata komanda: xyz".into())]);
+    assert_eq!(run_full("", ":xyz<CR>").2, vec![Action::Message("unknown command: xyz".into())]);
     // Backspace on an empty command line leaves it
     let (_, vim, _) = run_full("", ":<BS>");
     assert_eq!(vim.mode, Mode::Normal);
@@ -295,4 +295,47 @@ fn double_dash_becomes_long_dash_while_typing() {
     assert_eq!(text("", "i-- Stoj! -- reče.<Esc>"), "— Stoj! — reče.");
     assert_eq!(text("", "ia-b<Esc>"), "a-b");
     assert_eq!(text("", "i--<Esc>u"), "");
+}
+
+#[test]
+fn mouse_and_ctrl_a_selection_copy_cut_paste() {
+    let mut buf = Buffer::from_text("Prva rečenica ovdje.\nDruga linija.");
+    let mut vim = Vim::new();
+    let mut rows = OneRowPerLine;
+    let mut actions = Vec::new();
+
+    // drag from "rečenica" to "ovdje"
+    vim.select(&mut buf, Pos::new(0, 5), Pos::new(0, 18));
+    assert_eq!(vim.mode, Mode::Visual);
+    vim.copy_selection(&mut buf, &mut actions);
+    assert_eq!(actions, vec![Action::Yank("rečenica ovdje".into())]);
+    assert_eq!(vim.mode, Mode::Normal);
+
+    // double click on a word with č selects just that word
+    actions.clear();
+    vim.select_word(&mut buf, Pos::new(0, 7));
+    vim.cut_selection(&mut buf, &mut actions);
+    assert_eq!(actions, vec![Action::Yank("rečenica".into())]);
+    assert_eq!(buf.line(0), "Prva  ovdje.");
+
+    // paste over a selection replaces it
+    vim.select_word(&mut buf, Pos::new(1, 0));
+    vim.paste_text(&mut buf, "Treća");
+    assert_eq!(buf.line(1), "Treća linija.");
+
+    // selecting from Insert mode ends Insert mode cleanly and undo still works
+    vim.handle_key(&mut buf, &mut rows, KeyPress::ch('A'), &mut actions);
+    vim.handle_key(&mut buf, &mut rows, KeyPress::ch('!'), &mut actions);
+    vim.select_all(&mut buf);
+    assert_eq!(vim.mode, Mode::VisualLine);
+    actions.clear();
+    vim.copy_selection(&mut buf, &mut actions);
+    assert_eq!(actions, vec![Action::Yank("Prva  ovdje.\nTreća linija.!\n".into())]);
+    vim.handle_key(&mut buf, &mut rows, KeyPress::ch('u'), &mut actions);
+    assert_eq!(buf.line(1), "Treća linija.");
+
+    // double click on an empty line does not panic
+    let mut empty = Buffer::from_text("a\n\nb");
+    vim.select_word(&mut empty, Pos::new(1, 0));
+    vim.select_word(&mut empty, Pos::new(9, 9));
 }

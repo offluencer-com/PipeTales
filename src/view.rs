@@ -23,17 +23,90 @@ use crate::buffer::{Buffer, Pos};
 use crate::compile::parse_image;
 use crate::vim::{Mode, Rows};
 
-/// Colours of the app.
+/// Colours of the app. The current theme is one number, read with `t()`;
+/// changing it costs nothing, and egui notices the new colours by itself.
 pub mod theme {
     use eframe::egui::Color32;
-    pub const BG: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
-    pub const PANEL: Color32 = Color32::from_rgb(0x1d, 0x1d, 0x20);
-    pub const TEXT: Color32 = Color32::from_rgb(0xd9, 0xd3, 0xc7);
-    pub const FAINT: Color32 = Color32::from_rgb(0x6c, 0x68, 0x62);
-    pub const ACCENT: Color32 = Color32::from_rgb(0xc9, 0xa8, 0x6a);
-    pub const SELECTION: Color32 = Color32::from_rgb(0x3b, 0x39, 0x45);
-    pub const GREEN: Color32 = Color32::from_rgb(0x39, 0xd3, 0x53);
-    pub const ROW: Color32 = Color32::from_rgb(0x2a, 0x29, 0x2e);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub struct Theme {
+        pub name: &'static str,
+        pub bg: Color32,
+        pub panel: Color32,
+        pub text: Color32,
+        pub faint: Color32,
+        pub accent: Color32,
+        pub selection: Color32,
+        pub green: Color32,
+        pub row: Color32,
+        pub dark: bool,
+    }
+
+    const fn rgb(hex: u32) -> Color32 {
+        Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+    }
+
+    pub const THEMES: [Theme; 4] = [
+        Theme {
+            name: "Dark",
+            bg: rgb(0x161618),
+            panel: rgb(0x1d1d20),
+            text: rgb(0xd9d3c7),
+            faint: rgb(0x6c6862),
+            accent: rgb(0xc9a86a),
+            selection: rgb(0x3b3945),
+            green: rgb(0x39d353),
+            row: rgb(0x2a292e),
+            dark: true,
+        },
+        Theme {
+            name: "Wood",
+            bg: rgb(0x221810),
+            panel: rgb(0x2b1f15),
+            text: rgb(0xe6d6bd),
+            faint: rgb(0x8a735b),
+            accent: rgb(0xd9a55c),
+            selection: rgb(0x4c3726),
+            green: rgb(0x8fce5a),
+            row: rgb(0x3a2a1d),
+            dark: true,
+        },
+        Theme {
+            name: "Forest",
+            bg: rgb(0x111c16),
+            panel: rgb(0x17241c),
+            text: rgb(0xd5ddcf),
+            faint: rgb(0x6c8172),
+            accent: rgb(0xcdb470),
+            selection: rgb(0x2a4133),
+            green: rgb(0x5fd77a),
+            row: rgb(0x213328),
+            dark: true,
+        },
+        Theme {
+            name: "Paper",
+            bg: rgb(0xf3eee3),
+            panel: rgb(0xe9e2d4),
+            text: rgb(0x2b2620),
+            faint: rgb(0x8f8678),
+            accent: rgb(0x8c5a24),
+            selection: rgb(0xd8ccb4),
+            green: rgb(0x2f8a3c),
+            row: rgb(0xddd3c1),
+            dark: false,
+        },
+    ];
+
+    static CURRENT: AtomicUsize = AtomicUsize::new(0);
+
+    /// The theme in use.
+    pub fn t() -> &'static Theme {
+        &THEMES[CURRENT.load(Ordering::Relaxed)]
+    }
+
+    pub fn set(index: usize) {
+        CURRENT.store(index.min(THEMES.len() - 1), Ordering::Relaxed);
+    }
 }
 
 /// How the text is laid out this frame. Implements `Rows` for the Vim keys.
@@ -42,6 +115,8 @@ pub struct TextLayout {
     /// Width of the text column.
     pub width: f32,
     pub font_size: f32,
+    /// Line height as a multiple of the font size.
+    pub spacing: f32,
     /// First-line indent for paragraphs (scenes).
     pub indent: bool,
     /// Highlight "Key:" at the start of lines (character / location sheets).
@@ -52,18 +127,19 @@ pub struct TextLayout {
 
 impl TextLayout {
     pub fn line_height(&self) -> f32 {
-        (self.font_size * 1.55).round()
+        (self.font_size * self.spacing).round()
     }
 
     /// Lays out one paragraph (egui caches the result between frames).
     pub fn galley(&self, text: &str) -> Arc<Galley> {
         let size = self.font_size;
+        let spacing = self.spacing;
         let mut job = LayoutJob::default();
         job.wrap.max_width = self.width;
         let fmt = |size: f32, color: Color32| egui::TextFormat {
             font_id: FontId::proportional(size),
             color,
-            line_height: Some((size * 1.55).round()),
+            line_height: Some((size * spacing).round()),
             ..Default::default()
         };
         let hashes = text.chars().take_while(|&c| c == '#').count();
@@ -73,16 +149,16 @@ impl TextLayout {
                 2 => size * 1.25,
                 _ => size * 1.1,
             };
-            job.append(&text[..hashes + 1], 0.0, fmt(big, theme::FAINT));
-            job.append(&text[hashes + 1..], 0.0, fmt(big, theme::ACCENT));
+            job.append(&text[..hashes + 1], 0.0, fmt(big, theme::t().faint));
+            job.append(&text[hashes + 1..], 0.0, fmt(big, theme::t().accent));
         } else if self.fields
             && let Some(colon) = field_key_len(text)
         {
-            job.append(&text[..colon], 0.0, fmt(size, theme::ACCENT));
-            job.append(&text[colon..], 0.0, fmt(size, theme::TEXT));
+            job.append(&text[..colon], 0.0, fmt(size, theme::t().accent));
+            job.append(&text[colon..], 0.0, fmt(size, theme::t().text));
         } else {
             let indent = if self.indent && !text.is_empty() { size * 1.5 } else { 0.0 };
-            job.append(text, indent, fmt(size, theme::TEXT));
+            job.append(text, indent, fmt(size, theme::t().text));
         }
         self.ctx.fonts_mut(|f| f.layout_job(job))
     }
@@ -349,7 +425,7 @@ impl Editor<'_> {
                         self.draw_selection(buf, line, &g, origin, sel);
                     }
                     let rect = Rect::from_min_size(origin, vec2(self.layout.width, g.size().y));
-                    self.painter.galley(origin, g.clone(), theme::TEXT);
+                    self.painter.galley(origin, g.clone(), theme::t().text);
                     if line == cur.line {
                         self.draw_cursor(buf, &g, origin, mode);
                     }
@@ -394,7 +470,7 @@ impl Editor<'_> {
                     row.pos.x + row.x_offset((re - start).into())
                 };
                 let r = Rect::from_min_max(pos2(x0, row.min_y()), pos2(x1.max(x0 + 3.0), row.max_y()));
-                self.painter.rect_filled(r.translate(origin.to_vec2()), 2.0, theme::SELECTION);
+                self.painter.rect_filled(r.translate(origin.to_vec2()), 2.0, theme::t().selection);
             }
             start += n;
         }
@@ -408,7 +484,7 @@ impl Editor<'_> {
         let y1 = r.bottom() - h * 0.08;
         if mode == Mode::Insert {
             let rect = Rect::from_min_max(pos2(r.left() - 1.0, y0), pos2(r.left() + 1.0, y1));
-            self.painter.rect_filled(rect, 0.0, theme::ACCENT);
+            self.painter.rect_filled(rect, 0.0, theme::t().accent);
         } else {
             let next = g.pos_from_cursor(TextLayout::cc(cur.col + 1)).translate(origin.to_vec2());
             let w = if cur.col < buf.line_len(cur.line) && (next.top() - r.top()).abs() < 1.0 && next.left() > r.left() {
@@ -417,7 +493,7 @@ impl Editor<'_> {
                 self.layout.font_size * 0.45
             };
             let rect = Rect::from_min_max(pos2(r.left(), y0), pos2(r.left() + w, y1));
-            self.painter.rect_filled(rect, 1.0, theme::ACCENT.gamma_multiply(0.55));
+            self.painter.rect_filled(rect, 1.0, theme::t().accent.gamma_multiply(0.55));
         }
     }
 
@@ -442,18 +518,18 @@ impl Editor<'_> {
                     }
                 }
                 self.painter.add(egui::epaint::RectShape::filled(rect, round, Color32::WHITE).with_texture(id, uv));
-                self.painter.rect_stroke(rect, round, Stroke::new(1.0, theme::ROW), StrokeKind::Outside);
+                self.painter.rect_stroke(rect, round, Stroke::new(1.0, theme::t().row), StrokeKind::Outside);
             }
             None => {
-                self.painter.rect_stroke(rect, round, Stroke::new(1.0, theme::FAINT.gamma_multiply(0.6)), StrokeKind::Inside);
+                self.painter.rect_stroke(rect, round, Stroke::new(1.0, theme::t().faint.gamma_multiply(0.6)), StrokeKind::Inside);
                 let label = match (path, style) {
-                    (Some(p), _) if self.pictures.failed(p) => "slika nije pronađena",
+                    (Some(p), _) if self.pictures.failed(p) => "picture not found",
                     (Some(_), _) => "",
-                    (None, PicStyle::Portrait) => "portrait\nprevuci sliku ovdje",
-                    (None, PicStyle::Banner) => "banner — prevuci sliku ovdje",
-                    (None, PicStyle::Plain) => "prevuci sliku ovdje",
+                    (None, PicStyle::Portrait) => "portrait\ndrop a picture here",
+                    (None, PicStyle::Banner) => "banner — drop a picture here",
+                    (None, PicStyle::Plain) => "drop a picture here",
                 };
-                self.painter.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(14.0), theme::FAINT);
+                self.painter.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(14.0), theme::t().faint);
             }
         }
     }

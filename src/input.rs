@@ -87,13 +87,13 @@ impl LineInput {
     /// Draws "label text|" starting at `pos` (left-center anchor). Returns its rect.
     pub fn draw(&self, painter: &Painter, pos: Pos2, size: f32) -> Rect {
         let font = FontId::proportional(size);
-        let label = painter.text(pos, Align2::LEFT_CENTER, &self.label, font.clone(), theme::FAINT);
+        let label = painter.text(pos, Align2::LEFT_CENTER, &self.label, font.clone(), theme::t().faint);
         let tpos = pos2(label.right() + size * 0.4, pos.y);
-        let rect = painter.text(tpos, Align2::LEFT_CENTER, &self.text, font.clone(), theme::TEXT);
+        let rect = painter.text(tpos, Align2::LEFT_CENTER, &self.text, font.clone(), theme::t().text);
         let before: String = self.text.chars().take(self.cursor).collect();
-        let w = painter.ctx().fonts_mut(|f| f.layout_no_wrap(before, font, theme::TEXT).size().x);
+        let w = painter.ctx().fonts_mut(|f| f.layout_no_wrap(before, font, theme::t().text).size().x);
         let x = tpos.x + w;
-        painter.rect_filled(Rect::from_center_size(pos2(x + 1.0, pos.y), vec2(2.0, size * 1.1)), 0.0, theme::ACCENT);
+        painter.rect_filled(Rect::from_center_size(pos2(x + 1.0, pos.y), vec2(2.0, size * 1.1)), 0.0, theme::t().accent);
         label.union(rect)
     }
 }

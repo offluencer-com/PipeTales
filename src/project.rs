@@ -322,13 +322,13 @@ fn names_in_order(dir: &Path) -> Vec<String> {
 pub fn check_name(name: &str) -> Result<String, String> {
     let name = name.trim().trim_end_matches('.').trim().to_string();
     if name.is_empty() {
-        return Err("ime je prazno".into());
+        return Err("the name is empty".into());
     }
     if name.starts_with('.') {
-        return Err("ime ne smije počinjati tačkom".into());
+        return Err("a name cannot start with a dot".into());
     }
     if let Some(c) = name.chars().find(|c| r#"/\:*?"<>|"#.contains(*c) || c.is_control()) {
-        return Err(format!("znak '{c}' nije dozvoljen u imenu"));
+        return Err(format!("'{c}' is not allowed in a name"));
     }
     Ok(name)
 }
@@ -351,7 +351,7 @@ pub fn create(book: &Book, dir: &Path, after: Option<&str>, raw_name: &str) -> R
     let file_name = if make_dir || is_text_file(&name) { name.clone() } else { format!("{name}.txt") };
     let path = dir.join(&file_name);
     if path.exists() {
-        return Err(format!("'{name}' već postoji"));
+        return Err(format!("'{name}' already exists"));
     }
     if make_dir {
         fs::create_dir_all(&path).map_err(|e| e.to_string())?;
@@ -372,7 +372,7 @@ pub fn create(book: &Book, dir: &Path, after: Option<&str>, raw_name: &str) -> R
 /// Renames a file or folder (a file keeps its ".txt"). Returns the new path.
 pub fn rename(book: &Book, path: &Path, raw_name: &str) -> Result<PathBuf, String> {
     if book.is_protected(path) {
-        return Err("ovo se ne može preimenovati".into());
+        return Err("this cannot be renamed".into());
     }
     let name = check_name(raw_name)?;
     let is_dir = path.is_dir();
@@ -385,11 +385,11 @@ pub fn rename(book: &Book, path: &Path, raw_name: &str) -> Result<PathBuf, Strin
     if new_file_name == old_file_name {
         return Ok(path.to_path_buf());
     }
-    let dir = path.parent().ok_or("nema roditeljskog foldera")?;
+    let dir = path.parent().ok_or("there is no parent folder")?;
     let new_path = dir.join(&new_file_name);
     // On Windows "a" and "A" are the same name: allow changing only the case.
     if new_path.exists() && new_file_name.to_lowercase() != old_file_name.to_lowercase() {
-        return Err(format!("'{name}' već postoji"));
+        return Err(format!("'{name}' already exists"));
     }
     let names = names_in_order(dir);
     fs::rename(path, &new_path).map_err(|e| e.to_string())?;
@@ -405,7 +405,7 @@ pub fn rename(book: &Book, path: &Path, raw_name: &str) -> Result<PathBuf, Strin
 /// one wrong key. Returns where it went.
 pub fn delete(book: &Book, path: &Path) -> Result<PathBuf, String> {
     if book.is_protected(path) {
-        return Err("ovo se ne može obrisati".into());
+        return Err("this cannot be deleted".into());
     }
     let trash = book.root.join(META).join("trash");
     fs::create_dir_all(&trash).map_err(|e| e.to_string())?;
@@ -430,9 +430,9 @@ pub fn delete(book: &Book, path: &Path) -> Result<PathBuf, String> {
 
 /// Moves an entry one place up (`delta` = -1) or down (+1) inside its folder.
 pub fn move_in_order(book: &Book, path: &Path, delta: i32) -> Result<(), String> {
-    let dir = path.parent().ok_or("nema roditeljskog foldera")?;
+    let dir = path.parent().ok_or("there is no parent folder")?;
     if dir == book.root {
-        return Err("ovo se ne pomjera".into());
+        return Err("this cannot be moved".into());
     }
     let mut names = names_in_order(dir);
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -448,17 +448,17 @@ pub fn move_in_order(book: &Book, path: &Path, delta: i32) -> Result<(), String>
 /// Moves (cut + paste) or copies an entry into folder `dir`.
 pub fn paste(book: &Book, path: &Path, dir: &Path, copy: bool) -> Result<PathBuf, String> {
     if !copy && book.is_protected(path) {
-        return Err("ovo se ne može premjestiti".into());
+        return Err("this cannot be moved".into());
     }
     if dir.starts_with(path) {
-        return Err("folder se ne može staviti u samog sebe".into());
+        return Err("a folder cannot go inside itself".into());
     }
     let chapters = book.root.join(CHAPTERS);
     if path.is_dir() && dir.parent() == Some(chapters.as_path()) {
-        return Err("u poglavlje idu samo scene".into());
+        return Err("only scenes go into a chapter".into());
     }
     if !path.is_dir() && dir == chapters {
-        return Err("scena mora biti u poglavlju".into());
+        return Err("a scene must be inside a chapter".into());
     }
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let mut target = dir.join(&name);
@@ -467,7 +467,7 @@ pub fn paste(book: &Book, path: &Path, dir: &Path, copy: bool) -> Result<PathBuf
     }
     if target.exists() {
         if !copy {
-            return Err(format!("'{name}' već postoji tamo"));
+            return Err(format!("'{name}' already exists there"));
         }
         let stem = display_name(path, path.is_dir());
         let ext = if path.is_dir() { String::new() } else { path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default() };
@@ -533,7 +533,7 @@ pub fn import_image(book: &Book, source: &Path) -> Result<String, String> {
         return Ok(rel.to_string_lossy().replace('\\', "/"));
     }
     fs::create_dir_all(&images).map_err(|e| e.to_string())?;
-    let stem = source.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "slika".into());
+    let stem = source.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "picture".into());
     let stem: String = stem.chars().map(|c| if r#"/\:*?"<>|()[] "#.contains(c) { '-' } else { c }).collect();
     let ext = source.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "png".into());
     let mut name = format!("{stem}.{ext}");

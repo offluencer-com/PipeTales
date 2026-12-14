@@ -15,6 +15,7 @@
 //! | gg / G         | first / last                                   |
 //! | R              | refresh                                        |
 //! | q, Space e     | close the tree                                 |
+//! | S / U          | settings / update (the buttons under the tree) |
 //! | Esc            | back to the text, tree stays open              |
 
 use std::collections::HashSet;
@@ -136,6 +137,11 @@ impl Tree {
         }
         self.refresh(book);
         self.select_path(path);
+    }
+
+    /// True while a name or a y/n question is being typed.
+    pub fn prompting(&self) -> bool {
+        self.prompt.is_some()
     }
 
     /// True while waiting to see if `Space l` becomes `Space l v`.
@@ -261,44 +267,44 @@ impl Tree {
                     None => (book.root.join(CHAPTERS), None),
                 };
                 let label = if dir == book.root.join(CHAPTERS) {
-                    "novo poglavlje:"
+                    "new chapter:"
                 } else if book.is_chapter(&dir) {
-                    "nova scena:"
+                    "new scene:"
                 } else {
-                    "novo (ime/ = folder):"
+                    "new (name/ = folder):"
                 };
                 self.prompt = Some((PromptKind::Add { dir, after }, LineInput::new(label, "")));
             }
             'r' => {
                 if let Some(e) = sel {
                     if book.is_protected(&e.path) {
-                        ev.push(TreeEvent::Message("ovo se ne može preimenovati".into()));
+                        ev.push(TreeEvent::Message("this cannot be renamed".into()));
                     } else {
                         let name = e.display_name();
-                        self.prompt = Some((PromptKind::Rename(e.path), LineInput::new("novo ime:", &name)));
+                        self.prompt = Some((PromptKind::Rename(e.path), LineInput::new("new name:", &name)));
                     }
                 }
             }
             'd' => {
                 if let Some(e) = sel {
                     if book.is_protected(&e.path) {
-                        ev.push(TreeEvent::Message("ovo se ne može obrisati".into()));
+                        ev.push(TreeEvent::Message("this cannot be deleted".into()));
                     } else {
-                        let label = format!("obriši '{}'? y/n", e.display_name());
+                        let label = format!("delete '{}'? y/n", e.display_name());
                         self.prompt = Some((PromptKind::Delete(e.path), LineInput::new(&label, "")));
                     }
                 }
             }
             'x' | 'c' => {
                 if let Some(e) = sel {
-                    let what = if c == 'x' { "isječeno" } else { "kopirano" };
-                    ev.push(TreeEvent::Message(format!("{what}: {}  (p = zalijepi)", e.display_name())));
+                    let what = if c == 'x' { "cut" } else { "copied" };
+                    ev.push(TreeEvent::Message(format!("{what}: {}  (p = paste)", e.display_name())));
                     self.clip = Some((e.path, c == 'c'));
                 }
             }
             'p' => {
                 let Some((from, copy)) = self.clip.clone() else {
-                    ev.push(TreeEvent::Message("ništa nije isječeno (x) ni kopirano (c)".into()));
+                    ev.push(TreeEvent::Message("nothing cut (x) or copied (c) yet".into()));
                     return ev;
                 };
                 let dir = match &sel {
@@ -324,7 +330,7 @@ impl Tree {
             'y' => {
                 if let Some(e) = sel {
                     ev.push(TreeEvent::Action(Action::Yank(e.display_name())));
-                    ev.push(TreeEvent::Message(format!("ime kopirano: {}", e.display_name())));
+                    ev.push(TreeEvent::Message(format!("name copied: {}", e.display_name())));
                 }
             }
             'J' | 'K' => {
@@ -355,7 +361,7 @@ impl Tree {
                         self.refresh(book);
                         ev.push(TreeEvent::Deleted(path));
                         ev.push(TreeEvent::Changed);
-                        ev.push(TreeEvent::Message("obrisano (u .vwriter/trash)".into()));
+                        ev.push(TreeEvent::Message("deleted (moved to .vwriter/trash)".into()));
                     }
                     Err(e) => ev.push(TreeEvent::Message(e)),
                 }
@@ -409,14 +415,14 @@ impl Tree {
     // ------------------------------------------------------------------
 
     pub fn draw(&mut self, painter: &Painter, rect: Rect, title: &str, open_file: Option<&Path>) {
-        painter.rect_filled(rect, 0.0, theme::PANEL);
+        painter.rect_filled(rect, 0.0, theme::t().panel);
         let font = FontId::proportional(FONT);
         painter.text(
             pos2(rect.left() + 16.0, rect.top() + 22.0),
             Align2::LEFT_CENTER,
             title,
             FontId::proportional(13.0),
-            theme::FAINT,
+            theme::t().faint,
         );
         let top = rect.top() + 44.0;
         let prompt_h = if self.prompt.is_some() { 40.0 } else { 0.0 };
@@ -437,7 +443,7 @@ impl Tree {
             let row_rect = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), ROW_H));
             self.rows.push((row_rect, idx));
             if idx == self.selected {
-                let color = if self.focused { theme::ROW } else { theme::ROW.gamma_multiply(0.5) };
+                let color = if self.focused { theme::t().row } else { theme::t().row.gamma_multiply(0.5) };
                 painter.rect_filled(row_rect.shrink2(vec2(6.0, 1.0)), 4.0, color);
             }
             let x = rect.left() + 18.0 + item.depth as f32 * 16.0;
@@ -451,18 +457,18 @@ impl Tree {
                 } else {
                     vec![pos2(x - s * 0.6, cy - s), pos2(x + s * 0.7, cy), pos2(x - s * 0.6, cy + s)]
                 };
-                painter.add(Shape::convex_polygon(pts, theme::FAINT, Stroke::NONE));
+                painter.add(Shape::convex_polygon(pts, theme::t().faint, Stroke::NONE));
             } else if is_open_file {
-                painter.circle_filled(pos2(x, cy), 2.5, theme::ACCENT);
+                painter.circle_filled(pos2(x, cy), 2.5, theme::t().accent);
             }
             let color: Color32 = if clip_path.as_deref() == Some(item.entry.path.as_path()) {
-                theme::FAINT.gamma_multiply(0.6)
+                theme::t().faint.gamma_multiply(0.6)
             } else if is_open_file {
-                theme::ACCENT
+                theme::t().accent
             } else if item.depth == 0 {
-                theme::TEXT
+                theme::t().text
             } else {
-                theme::TEXT.gamma_multiply(0.85)
+                theme::t().text.gamma_multiply(0.85)
             };
             let name = item.entry.display_name();
             let max_w = rect.right() - x - 22.0;
@@ -475,7 +481,7 @@ impl Tree {
             let y = rect.bottom() - prompt_h / 2.0;
             painter.line_segment(
                 [pos2(rect.left() + 10.0, rect.bottom() - prompt_h), pos2(rect.right() - 10.0, rect.bottom() - prompt_h)],
-                Stroke::new(1.0, theme::ROW),
+                Stroke::new(1.0, theme::t().row),
             );
             input.draw(&painter.with_clip_rect(rect), pos2(rect.left() + 16.0, y), 14.5);
         }

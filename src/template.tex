@@ -18,10 +18,15 @@
   \newcommand{\spaced}[1]{\textls{#1}}
 \else
   \usepackage{fontspec}
-  \IfFontExistsTF{Libron}{\setmainfont{Libron}\def\vwfont{Libron}}{%
-    \IfFontExistsTF{EB Garamond}{\setmainfont{EB Garamond}\def\vwfont{EB Garamond}}{\def\vwfont{Latin Modern Roman}}}
+  % EB Garamond from the LaTeX package files (works in Vwriter's own LaTeX, Tectonic)
+  \def\vwopts{Extension=.otf,UprightFont=*-Regular,ItalicFont=*-Italic,BoldFont=*-Bold,BoldItalicFont=*-BoldItalic}
+  \IfFontExistsTF{Libron}{\def\vwfont{Libron}\def\vwopts{}}{%
+    \IfFontExistsTF{EBGaramond-Regular.otf}{\def\vwfont{EBGaramond}}{%
+      \IfFontExistsTF{EB Garamond}{\def\vwfont{EB Garamond}\def\vwopts{}}{\def\vwfont{Latin Modern Roman}\def\vwopts{}}}}
+  \edef\vwset{\noexpand\setmainfont{\vwfont}[\vwopts]%
+    \noexpand\newfontfamily\noexpand\spacedfont{\vwfont}[\vwopts,LetterSpace=9]}
+  \vwset
   \usepackage{microtype}
-  \newfontfamily\spacedfont{\vwfont}[LetterSpace=9]
   \newcommand{\spaced}[1]{{\spacedfont #1}}
 \fi
 

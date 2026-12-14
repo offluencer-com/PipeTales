@@ -9,6 +9,9 @@
 //! - `view`    drawing the text (typewriter scrolling, pictures)
 //! - `tree`    the side tree (nvim-tree keys)
 //! - `input`   one-line text field (names, goal)
+//! - `settings` theme, fonts, sizes (the settings panel)
+//! - `update`  the update button (new version from GitHub)
+//! - `net`     downloads (through the curl program)
 //! - `app`     ties everything together
 
 // On Windows: no black console window next to the app.
@@ -18,22 +21,25 @@ mod app;
 mod buffer;
 mod compile;
 mod input;
+mod net;
 mod project;
 #[cfg(debug_assertions)]
 mod script;
+mod settings;
 mod stats;
 mod tree;
+mod update;
 mod view;
 mod vim;
 
 use std::path::PathBuf;
 
-const HELP: &str = "Vwriter — minimalna aplikacija za pisanje
+const HELP: &str = "Vwriter — a minimal writing app
 
-upotreba: vwriter [folder-knjige]
+usage: vwriter [book-folder]
 
-Bez argumenta otvara posljednju knjigu (ili Documents/Vwriter/Nova knjiga).
-Space e  tree   ·   Space l  PDF   ·   Space l v  pogledaj PDF   ·   Space g  dnevni cilj
+Without an argument it opens the last book (or Documents/Vwriter/My Book).
+Space e  tree   ·   Space l  PDF   ·   Space l v  view PDF   ·   Space g  daily goal
 ";
 
 fn main() -> eframe::Result {

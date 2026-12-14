@@ -15,8 +15,10 @@ use crate::buffer::{Buffer, Pos};
 use crate::compile::{self, parse_image};
 use crate::input::{InputResult, LineInput};
 use crate::project::{self, Book, FileKind};
+use crate::settings::{self, Change, Settings};
 use crate::stats::{self, Config, Daily, count_words};
 use crate::tree::{Tree, TreeEvent};
+use crate::update::{self, Updater};
 use crate::view::{self, Editor, Pictures, Placed, TextLayout, theme};
 use crate::vim::{Action, Key, KeyPress, Mode, Vim};
 
@@ -24,6 +26,14 @@ use crate::vim::{Action, Key, KeyPress, Mode, Vim};
 const AUTOSAVE_AFTER: Duration = Duration::from_millis(800);
 /// How long `Space l` waits for a following `v` before compiling.
 const LEADER_WAIT: Duration = Duration::from_millis(650);
+/// Height of the two buttons (update, settings) under the tree.
+const FOOTER_H: f32 = 44.0;
+
+/// News from the background PDF build.
+enum CompileMsg {
+    Status(String),
+    Done(Result<PathBuf, String>),
+}
 
 pub struct App {
     config: Config,
@@ -45,13 +55,20 @@ pub struct App {
     goal_input: Option<LineInput>,
     book_input: Option<LineInput>,
     message: Option<(String, Instant)>,
-    compile_rx: Option<Receiver<Result<PathBuf, String>>>,
+    compile_rx: Option<Receiver<CompileMsg>>,
     viewer: Option<Child>,
     leader_since: Option<Instant>,
     pictures: Pictures,
     placed: Vec<Placed>,
     counter_rect: Rect,
     tree_rect: Rect,
+    /// The settings panel, when it is open (it takes the place of the tree).
+    settings: Option<Settings>,
+    updater: Updater,
+    update_rect: Rect,
+    settings_rect: Rect,
+    /// Where a mouse drag started in the text (for selecting with the mouse).
+    drag_from: Option<(Pos2, Pos)>,
     scroll_acc: f32,
     /// Book title (from book.txt), shown at the top of the tree.
     title: String,
@@ -100,8 +117,8 @@ fn translate(key: egui::Key, ctrl: bool) -> Option<KeyPress> {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, book_arg: Option<PathBuf>) -> Self {
         let mut config = Config::load();
-        setup_fonts(&cc.egui_ctx, &config);
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        settings::apply_fonts(&cc.egui_ctx, &config);
+        settings::apply_theme(&cc.egui_ctx, &config);
 
         let wanted = book_arg.or_else(|| config.book.clone()).unwrap_or_else(stats::default_book_dir);
         let book = Book::open(&wanted)
@@ -140,6 +157,11 @@ impl App {
             placed: Vec::new(),
             counter_rect: Rect::NOTHING,
             tree_rect: Rect::NOTHING,
+            settings: None,
+            updater: Updater::new(),
+            update_rect: Rect::NOTHING,
+            settings_rect: Rect::NOTHING,
+            drag_from: None,
             scroll_acc: 0.0,
             title: String::new(),
             #[cfg(debug_assertions)]
@@ -176,7 +198,7 @@ impl App {
         }
         let bytes = match fs::read(path) {
             Ok(b) => b,
-            Err(e) => return self.say(format!("ne mogu da otvorim: {e}")),
+            Err(e) => return self.say(format!("cannot open: {e}")),
         };
         self.save();
         if let Some(old) = &self.file {
@@ -228,7 +250,7 @@ impl App {
                 }
             }
             Err(e) => {
-                let msg = format!("GREŠKA pri snimanju: {e}");
+                let msg = format!("ERROR while saving: {e}");
                 self.say(msg);
             }
         }
@@ -243,7 +265,7 @@ impl App {
             return;
         }
         if self.buf.version != self.saved_version {
-            self.say("pažnja: fajl je promijenjen i u drugom programu".into());
+            self.say("warning: this file was also changed by another program".into());
             return;
         }
         if let Ok(text) = fs::read_to_string(&f) {
@@ -286,9 +308,9 @@ impl App {
                 self.config.save();
                 ctx.send_viewport_cmd(ViewportCommand::Title("Vwriter".into()));
                 self.title = self.book.info().title;
-                self.say(format!("knjiga: {}", self.title));
+                self.say(format!("book: {}", self.title));
             }
-            Err(e) => self.say(format!("ne mogu da otvorim knjigu: {e}")),
+            Err(e) => self.say(format!("cannot open the book: {e}")),
         }
     }
 
@@ -331,25 +353,28 @@ impl App {
     // ------------------------------------------------------------------
 
     fn say(&mut self, text: String) {
-        let secs = if text.contains("greška") || text.contains("GREŠKA") || text.contains("LaTeX") { 10 } else { 4 };
+        let secs = if text.contains("error") || text.contains("ERROR") || text.contains("LaTeX") { 10 } else { 4 };
         self.message = Some((text, Instant::now() + Duration::from_secs(secs)));
     }
 
     fn start_compile(&mut self, ctx: &egui::Context) {
         if self.compile_rx.is_some() {
-            return self.say("već kompajliram…".into());
+            return self.say("already building the PDF…".into());
         }
         self.save();
         let root = self.book.root.clone();
         let (tx, rx) = channel();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let result = compile::build_pdf(&Book { root });
-            let _ = tx.send(result);
-            ctx2.request_repaint();
+            let send = |m: CompileMsg| {
+                let _ = tx.send(m);
+                ctx2.request_repaint();
+            };
+            let result = compile::build_pdf(&Book { root }, &|s| send(CompileMsg::Status(s)));
+            send(CompileMsg::Done(result));
         });
         self.compile_rx = Some(rx);
-        self.message = Some(("kompajliram…".into(), Instant::now() + Duration::from_secs(3600)));
+        self.message = Some(("building PDF…".into(), Instant::now() + Duration::from_secs(3600)));
     }
 
     fn poll_compile(&mut self) {
@@ -358,13 +383,16 @@ impl App {
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.compile_rx = None;
-                self.say("kompajliranje prekinuto".into());
+                self.say("PDF build stopped".into());
             }
-            Ok(result) => {
+            Ok(CompileMsg::Status(s)) => {
+                self.message = Some((s, Instant::now() + Duration::from_secs(3600)));
+            }
+            Ok(CompileMsg::Done(result)) => {
                 self.compile_rx = None;
                 match result {
                     Ok(pdf) => {
-                        self.say("pdf gotov".into());
+                        self.say("PDF ready".into());
                         self.show_pdf(&pdf, false);
                     }
                     Err(e) => self.say(e),
@@ -388,7 +416,7 @@ impl App {
         }
         if self.viewer_running() {
             if from_view_key {
-                self.say("PDF je već otvoren".into());
+                self.say("the PDF is already open".into());
             }
             return;
         }
@@ -404,14 +432,14 @@ impl App {
 
     fn drop_picture(&mut self, source: &Path) {
         if self.file.is_none() {
-            return self.say("prvo otvori fajl pa onda prevuci sliku".into());
+            return self.say("open a file first, then drop the picture".into());
         }
         if !project::is_image_file(source) {
-            return self.say("to nije slika (png, jpg, webp)".into());
+            return self.say("that is not a picture (png, jpg, webp)".into());
         }
         let rel = match project::import_image(&self.book, source) {
             Ok(r) => r,
-            Err(e) => return self.say(format!("ne mogu da kopiram sliku: {e}")),
+            Err(e) => return self.say(format!("cannot copy the picture: {e}")),
         };
         let cur = self.buf.cursor.line;
         let target = if parse_image(self.buf.line(cur)).is_some() {
@@ -463,6 +491,14 @@ impl App {
                 self.tree.focused = false;
                 return true;
             }
+            K::A if self.editor_has_keys() && self.file.is_some() => {
+                self.vim.select_all(&mut self.buf);
+                return true;
+            }
+            K::Comma => {
+                self.toggle_settings();
+                return true;
+            }
             _ => return false,
         };
         self.run_action(action, ctx);
@@ -479,7 +515,7 @@ impl App {
                     match s.trim().parse::<u32>() {
                         Ok(g) => self.run_action(Action::SetGoal(g), ctx),
                         Err(_) if s.trim().is_empty() => self.run_action(Action::SetGoal(0), ctx),
-                        Err(_) => self.say("cilj mora biti broj".into()),
+                        Err(_) => self.say("the goal must be a number".into()),
                     }
                 }
             }
@@ -497,6 +533,16 @@ impl App {
             return;
         }
         if self.tree.open && self.tree.focused {
+            if let Some(panel) = self.settings.as_mut() {
+                let change = panel.handle_key(k, &mut self.config);
+                return self.settings_changed(change, ctx);
+            }
+            if !self.tree.prompting() && k == KeyPress::ch('S') {
+                return self.toggle_settings();
+            }
+            if !self.tree.prompting() && k == KeyPress::ch('U') {
+                return self.updater.press(ctx);
+            }
             self.save();
             let events = self.tree.handle_key(&self.book, k);
             self.tree_events(events, ctx);
@@ -507,19 +553,73 @@ impl App {
         if self.file.is_none() && self.buf.version != 0 || self.file.is_none() && self.vim.mode == Mode::Insert {
             self.buf = Buffer::new();
             self.vim.reset();
-            self.say("prvo otvori ili napravi scenu: Space e".into());
+            self.say("open or create a scene first: Space e".into());
         }
         for a in actions {
             self.run_action(a, ctx);
         }
     }
 
+    /// Opens or closes the settings panel (in the place of the tree).
+    fn toggle_settings(&mut self) {
+        if self.settings.take().is_none() {
+            self.settings = Some(Settings::new());
+            self.tree.open = true;
+            self.tree.focused = true;
+        }
+    }
+
+    fn settings_changed(&mut self, change: Change, ctx: &egui::Context) {
+        match change {
+            Change::Nothing => {}
+            Change::Close => self.settings = None,
+            Change::Saved { fonts, theme } => {
+                if fonts {
+                    settings::apply_fonts(ctx, &self.config);
+                }
+                if theme {
+                    settings::apply_theme(ctx, &self.config);
+                }
+            }
+        }
+    }
+
+    /// The update button: a new version was installed, start it.
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        if let Some(err) = self.updater.poll() {
+            self.say(err);
+        }
+        if let update::State::Installed(v) = self.updater.state.clone() {
+            self.updater.state = update::State::Idle;
+            #[cfg(debug_assertions)]
+            if self.script.is_some() {
+                return self.say(format!("updated to {v}"));
+            }
+            self.save();
+            self.on_exit_save();
+            match update::restart(&self.book.root) {
+                Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                Err(e) => self.say(format!("updated to {v}, restart Vwriter ({e})")),
+            }
+        }
+    }
+
     fn run_action(&mut self, action: Action, ctx: &egui::Context) {
         match action {
             Action::ToggleTree => {
-                if self.tree.open {
+                if self.tree.open && !self.tree.focused {
+                    // visible but the text has the keys: go to the tree
+                    self.save();
+                    self.tree.focused = true;
+                    if self.settings.is_none()
+                        && let Some(f) = self.file.clone()
+                    {
+                        self.tree.reveal(&self.book, &f);
+                    }
+                } else if self.tree.open {
                     self.tree.open = false;
                     self.tree.focused = false;
+                    self.settings = None;
                 } else {
                     self.save();
                     self.tree.open = true;
@@ -537,7 +637,7 @@ impl App {
             }
             Action::Save => {
                 self.save();
-                self.say("sačuvano".into());
+                self.say("saved".into());
             }
             Action::Quit => {
                 self.save();
@@ -549,14 +649,14 @@ impl App {
             }
             Action::OpenBook => {
                 let root = self.book.root.to_string_lossy().to_string();
-                self.book_input = Some(LineInput::new("knjiga:", &root));
+                self.book_input = Some(LineInput::new("book folder:", &root));
             }
             Action::Yank(text) => ctx.copy_text(text),
             Action::Message(m) => self.say(m),
             Action::SetGoal(g) => {
                 self.config.goal = g;
                 self.config.save();
-                self.say(if g > 0 { format!("dnevni cilj: {g} riječi") } else { "bez dnevnog cilja".into() });
+                self.say(if g > 0 { format!("daily goal: {g} words") } else { "no daily goal".into() });
             }
         }
     }
@@ -604,6 +704,14 @@ impl App {
         }
     }
 
+    fn tree_width(&self, window: f32) -> f32 {
+        match (self.tree.open, self.settings.is_some()) {
+            (false, _) => 0.0,
+            (true, false) => (window * 0.28).clamp(220.0, 320.0),
+            (true, true) => (window * 0.3).clamp(290.0, 340.0),
+        }
+    }
+
     fn editor_has_keys(&self) -> bool {
         self.goal_input.is_none() && self.book_input.is_none() && !(self.tree.open && self.tree.focused)
     }
@@ -627,8 +735,10 @@ impl App {
                     }
                 }
                 Event::Paste(s) => self.paste(&s),
-                Event::Copy | Event::Cut if self.editor_has_keys() => {
-                    if matches!(self.vim.mode, Mode::Visual | Mode::VisualLine) {
+                Event::Copy | Event::Cut if self.editor_has_keys() && self.file.is_some() => {
+                    if !self.vim.has_selection() {
+                        self.say("select text first: drag the mouse, v, V or Ctrl+A".into());
+                    } else {
                         let mut actions = Vec::new();
                         if matches!(e, Event::Cut) {
                             self.vim.cut_selection(&mut self.buf, &mut actions);
@@ -663,10 +773,34 @@ impl App {
             }
         }
 
-        // Mouse clicks
-        let (clicked, pos) = ctx.input(|i| (i.pointer.primary_clicked(), i.pointer.interact_pos()));
+        // Mouse: click, drag to select, double click selects a word
+        let (clicked, pressed, down, double, pos) = ctx.input(|i| {
+            let p = &i.pointer;
+            (p.primary_clicked(), p.primary_pressed(), p.primary_down(), p.button_double_clicked(egui::PointerButton::Primary), p.interact_pos())
+        });
         if clicked && let Some(pos) = pos {
             self.click(pos, ctx);
+        }
+        let in_text = |app: &Self, p: Pos2| {
+            app.file.is_some() && editor_area.contains(p) && !app.counter_rect.contains(p) && !(app.tree.open && app.tree_rect.contains(p))
+        };
+        if let Some(pos) = pos.filter(|&p| in_text(self, p)) {
+            if pressed {
+                self.drag_from = view::hit_test(&self.placed, pos).map(|at| (pos, at));
+            } else if down
+                && let Some((start, from)) = self.drag_from
+                && start.distance(pos) > 4.0
+                && let Some(to) = view::hit_test(&self.placed, pos)
+            {
+                self.tree.focused = false;
+                self.vim.select(&mut self.buf, from, to);
+            }
+            if double && let Some(at) = view::hit_test(&self.placed, pos) {
+                self.vim.select_word(&mut self.buf, at);
+            }
+        }
+        if !down {
+            self.drag_from = None;
         }
 
         for f in dropped {
@@ -677,6 +811,17 @@ impl App {
     fn click(&mut self, pos: Pos2, ctx: &egui::Context) {
         if self.counter_rect.contains(pos) {
             return self.run_action(Action::EditGoal, ctx);
+        }
+        if self.tree.open && self.update_rect.contains(pos) {
+            return self.updater.press(ctx);
+        }
+        if self.tree.open && self.settings_rect.contains(pos) {
+            return self.toggle_settings();
+        }
+        if self.tree.open && self.tree_rect.contains(pos) && self.settings.is_some() {
+            self.tree.focused = true;
+            let change = self.settings.as_mut().map(|s| s.click(pos, &mut self.config)).unwrap_or(Change::Nothing);
+            return self.settings_changed(change, ctx);
         }
         if self.tree.open && self.tree_rect.contains(pos) {
             self.tree.focused = true;
@@ -798,7 +943,7 @@ impl App {
 
     fn draw(&mut self, ui: &mut egui::Ui, full: Rect, area: Rect, layout: &TextLayout) {
         let painter = ui.painter().clone();
-        painter.rect_filled(full, 0.0, theme::BG);
+        painter.rect_filled(full, 0.0, theme::t().bg);
 
         if self.file.is_some() {
             let selection = self.vim.selection(&self.buf);
@@ -806,12 +951,21 @@ impl App {
             self.placed = editor.draw(&self.buf, self.vim.mode, selection, area);
         } else {
             self.placed.clear();
-            painter.text(area.center(), Align2::CENTER_CENTER, "space e", FontId::proportional(16.0), theme::FAINT);
+            painter.text(area.center(), Align2::CENTER_CENTER, "space e", FontId::proportional(16.0), theme::t().faint);
         }
 
         if self.tree.open {
-            let open = self.file.clone();
-            self.tree.draw(&painter, self.tree_rect, &self.title, open.as_deref());
+            let list = Rect::from_min_max(self.tree_rect.min, pos2(self.tree_rect.right(), self.tree_rect.bottom() - FOOTER_H));
+            if let Some(panel) = self.settings.as_mut() {
+                panel.draw(&painter, list, &self.config);
+            } else {
+                let open = self.file.clone();
+                self.tree.draw(&painter, list, &self.title, open.as_deref());
+            }
+            self.draw_footer(&painter);
+        } else {
+            self.update_rect = Rect::NOTHING;
+            self.settings_rect = Rect::NOTHING;
         }
 
         // Bottom right: words written today (green when the goal is reached)
@@ -821,10 +975,10 @@ impl App {
         } else {
             let words = self.words_today();
             let done = self.config.goal > 0 && words as u64 >= self.config.goal as u64;
-            let color = if done { theme::GREEN } else { theme::FAINT };
+            let color = if done { theme::t().green } else { theme::t().faint };
             let galley = painter.layout_no_wrap(format!("words: {words}"), FontId::proportional(14.0), color);
             let r = Align2::RIGHT_BOTTOM.anchor_size(corner, galley.size());
-            painter.rect_filled(r.expand2(vec2(10.0, 4.0)), 4.0, theme::BG);
+            painter.rect_filled(r.expand2(vec2(10.0, 4.0)), 4.0, theme::t().bg);
             painter.galley(r.min, galley, color);
             self.counter_rect = r.expand(6.0);
         }
@@ -838,11 +992,49 @@ impl App {
         } else if let Some(input) = &self.book_input {
             input.draw(&painter, left, 14.0);
         } else if let Some((msg, _)) = &self.message {
-            let galley = painter.layout_no_wrap(msg.clone(), FontId::proportional(14.0), theme::FAINT);
+            let galley = painter.layout_no_wrap(msg.clone(), FontId::proportional(14.0), theme::t().faint);
             let r = Align2::LEFT_CENTER.anchor_size(left, galley.size());
-            painter.rect_filled(r.expand2(vec2(10.0, 4.0)), 4.0, theme::BG);
-            painter.galley(r.min, galley, theme::FAINT);
+            painter.rect_filled(r.expand2(vec2(10.0, 4.0)), 4.0, theme::t().bg);
+            painter.galley(r.min, galley, theme::t().faint);
         }
+    }
+}
+
+impl App {
+    /// The two buttons under the tree: update and settings.
+    fn draw_footer(&mut self, painter: &egui::Painter) {
+        let t = theme::t();
+        let r = self.tree_rect;
+        let footer = Rect::from_min_max(pos2(r.left(), r.bottom() - FOOTER_H), r.max);
+        painter.rect_filled(footer, 0.0, t.panel);
+        painter.line_segment([pos2(r.left() + 10.0, footer.top()), pos2(r.right() - 10.0, footer.top())], egui::Stroke::new(1.0, t.row));
+        let half = (footer.width() - 30.0) / 2.0;
+        let b1 = Rect::from_min_size(pos2(footer.left() + 10.0, footer.top() + 8.0), vec2(half, FOOTER_H - 16.0));
+        let b2 = Rect::from_min_size(pos2(b1.right() + 10.0, b1.top()), b1.size());
+        let available = matches!(self.updater.state, update::State::Available { .. });
+        let buttons = [
+            (b1, self.updater.label(), available),
+            (b2, "settings".to_string(), self.settings.is_some()),
+        ];
+        let hover = painter.ctx().input(|i| i.pointer.hover_pos());
+        for (rect, label, active) in buttons {
+            let hot = hover.is_some_and(|p| rect.contains(p));
+            let fill = if active || hot { t.row } else { t.panel };
+            painter.rect(rect, 5.0, fill, egui::Stroke::new(1.0, t.row), egui::StrokeKind::Inside);
+            let color = if active { t.accent } else { t.faint };
+            painter.with_clip_rect(rect).text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.5), color);
+        }
+        self.update_rect = b1;
+        self.settings_rect = b2;
+    }
+
+    /// Writes the settings file with the open book, file and cursor.
+    fn on_exit_save(&mut self) {
+        self.config.book = Some(self.book.root.clone());
+        self.config.file = self.file.clone();
+        self.config.line = self.buf.cursor.line;
+        self.config.col = self.buf.cursor.col;
+        self.config.save();
     }
 }
 
@@ -851,15 +1043,17 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.pictures.receive(&ctx);
         self.poll_compile();
+        self.poll_update(&ctx);
 
         let full = ui.max_rect();
-        let tree_w = if self.tree.open { (full.width() * 0.28).clamp(220.0, 320.0) } else { 0.0 };
+        let tree_w = self.tree_width(full.width());
         self.tree_rect = Rect::from_min_size(full.min, vec2(tree_w, full.height()));
         let area = Rect::from_min_max(pos2(full.left() + tree_w, full.top()), full.max);
         let mut layout = TextLayout {
             ctx: ctx.clone(),
             width: self.config.width.min(area.width() - 80.0).max(120.0),
             font_size: self.config.font_size,
+            spacing: self.config.line_spacing,
             indent: self.kind == FileKind::Scene,
             fields: matches!(self.kind, FileKind::Character | FileKind::Location),
             view_height: area.height(),
@@ -869,7 +1063,7 @@ impl eframe::App for App {
         #[cfg(debug_assertions)]
         self.run_script(&ctx, &mut layout);
         // the tree may have opened or closed: recompute the text area
-        let tree_w = if self.tree.open { (full.width() * 0.28).clamp(220.0, 320.0) } else { 0.0 };
+        let tree_w = self.tree_width(full.width());
         self.tree_rect = Rect::from_min_size(full.min, vec2(tree_w, full.height()));
         let area = Rect::from_min_max(pos2(full.left() + tree_w, full.top()), full.max);
         layout.width = self.config.width.min(area.width() - 80.0).max(120.0);
@@ -881,34 +1075,13 @@ impl eframe::App for App {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        let c = theme::BG;
+        // (the whole window is painted every frame; this only shows while it opens)
+        let c = theme::t().bg;
         [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save();
-        self.config.book = Some(self.book.root.clone());
-        self.config.file = self.file.clone();
-        self.config.line = self.buf.cursor.line;
-        self.config.col = self.buf.cursor.col;
-        self.config.save();
+        self.on_exit_save();
     }
-}
-
-fn setup_fonts(ctx: &egui::Context, config: &Config) {
-    use egui::{FontData, FontDefinitions, FontFamily};
-    use std::sync::Arc;
-    let mut fonts = FontDefinitions::empty();
-    fonts.font_data.insert(
-        "garamond".into(),
-        Arc::new(FontData::from_static(include_bytes!("../assets/fonts/EBGaramond-Regular.otf"))),
-    );
-    let mut family = vec!["garamond".to_string()];
-    if let Some(bytes) = config.font.as_ref().and_then(|p| fs::read(p).ok()) {
-        fonts.font_data.insert("custom".into(), Arc::new(FontData::from_owned(bytes)));
-        family.insert(0, "custom".into());
-    }
-    fonts.families.insert(FontFamily::Proportional, family.clone());
-    fonts.families.insert(FontFamily::Monospace, family);
-    ctx.set_fonts(fonts);
 }

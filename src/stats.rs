@@ -101,17 +101,61 @@ pub struct Config {
     pub font_size: f32,
     /// Width of the text column in points.
     pub width: f32,
-    /// Optional .ttf/.otf font file to use instead of the built-in EB Garamond.
+    /// Optional .ttf/.otf font file; when set it is used instead of `typeface`.
     pub font: Option<PathBuf>,
+    /// Name of a built-in font (see `settings::FONTS`).
+    pub typeface: String,
+    /// Colour theme (see `settings::THEMES`).
+    pub theme: String,
+    /// Distance between lines, as a multiple of the font size.
+    pub line_spacing: f32,
 }
+
+pub const DEFAULT_FONT_SIZE: f32 = 21.0;
+pub const DEFAULT_WIDTH: f32 = 680.0;
+pub const DEFAULT_LINE_SPACING: f32 = 1.55;
 
 impl Default for Config {
     fn default() -> Self {
-        Config { book: None, file: None, line: 0, col: 0, goal: 0, font_size: 21.0, width: 680.0, font: None }
+        Config {
+            book: None,
+            file: None,
+            line: 0,
+            col: 0,
+            goal: 0,
+            font_size: DEFAULT_FONT_SIZE,
+            width: DEFAULT_WIDTH,
+            font: None,
+            typeface: crate::settings::FONTS[0].name.to_string(),
+            theme: crate::settings::THEMES[0].name.to_string(),
+            line_spacing: DEFAULT_LINE_SPACING,
+        }
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CONFIG_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: this thread uses its own empty settings folder.
+#[cfg(test)]
+pub fn use_temp_config_dir() {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = crate::project::tests_support::temp_dir(&format!("config-{n}"));
+    TEST_CONFIG_DIR.with(|d| *d.borrow_mut() = Some(dir));
+}
+
 pub fn config_dir() -> PathBuf {
+    #[cfg(test)]
+    {
+        // tests never touch the real settings file
+        return TEST_CONFIG_DIR
+            .with(|d| d.borrow().clone())
+            .unwrap_or_else(|| std::env::temp_dir().join("vwriter-test-config"));
+    }
+    #[allow(unreachable_code)]
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
@@ -124,12 +168,12 @@ pub fn config_dir() -> PathBuf {
 }
 
 /// Where new books go when none was opened before:
-/// `Documents/Vwriter/Nova knjiga` in your home folder.
+/// `Documents/Vwriter/My Book` in your home folder.
 pub fn default_book_dir() -> PathBuf {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    home.join("Documents").join("Vwriter").join("Nova knjiga")
+    home.join("Documents").join("Vwriter").join("My Book")
 }
 
 impl Config {
@@ -145,9 +189,12 @@ impl Config {
                 "line" => c.line = value.parse().unwrap_or(0),
                 "col" => c.col = value.parse().unwrap_or(0),
                 "goal" => c.goal = value.parse().unwrap_or(0),
-                "font_size" => c.font_size = value.parse().unwrap_or(21.0f32).clamp(10.0, 48.0),
-                "width" => c.width = value.parse().unwrap_or(680.0f32).clamp(300.0, 2000.0),
+                "font_size" => c.font_size = value.parse().unwrap_or(DEFAULT_FONT_SIZE).clamp(10.0, 48.0),
+                "width" => c.width = value.parse().unwrap_or(DEFAULT_WIDTH).clamp(300.0, 2000.0),
+                "line_spacing" => c.line_spacing = value.parse().unwrap_or(DEFAULT_LINE_SPACING).clamp(1.0, 3.0),
                 "font" => c.font = path(),
+                "typeface" if crate::settings::font_index(value).is_some() => c.typeface = value.to_string(),
+                "theme" if crate::settings::theme_index(value).is_some() => c.theme = value.to_string(),
                 _ => {}
             }
         }
@@ -157,14 +204,18 @@ impl Config {
     pub fn to_text(&self) -> String {
         let p = |p: &Option<PathBuf>| p.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
         format!(
-            "# Vwriter settings\nbook = {}\nfile = {}\nline = {}\ncol = {}\ngoal = {}\nfont_size = {}\nwidth = {}\n\
-             # font = /path/to/font.ttf  (empty = built-in EB Garamond)\nfont = {}\n",
+            "# Vwriter settings (also changed from the Settings button in the tree)\nbook = {}\nfile = {}\nline = {}\n\
+             col = {}\ngoal = {}\ntheme = {}\ntypeface = {}\nfont_size = {}\nline_spacing = {}\nwidth = {}\n\
+             # font = /path/to/font.ttf  (empty = the typeface above)\nfont = {}\n",
             p(&self.book),
             p(&self.file),
             self.line,
             self.col,
             self.goal,
+            self.theme,
+            self.typeface,
             self.font_size,
+            self.line_spacing,
             self.width,
             p(&self.font)
         )
@@ -239,9 +290,16 @@ mod tests {
             font_size: 22.0,
             width: 700.0,
             font: None,
+            typeface: "Literata".into(),
+            theme: "Paper".into(),
+            line_spacing: 1.8,
         };
         assert_eq!(Config::parse(&c.to_text()), c);
         assert_eq!(Config::parse("garbage\ngoal = x"), Config::default());
+        // unknown names and wild numbers fall back to safe values
+        let c = Config::parse("theme = Neon\ntypeface = Comic\nline_spacing = 99\nfont_size = 1");
+        assert_eq!((c.theme.as_str(), c.typeface.as_str()), ("Dark", "EB Garamond"));
+        assert_eq!((c.line_spacing, c.font_size), (3.0, 10.0));
     }
 
     #[test]

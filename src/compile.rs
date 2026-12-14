@@ -16,8 +16,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
+use crate::net::quiet_command;
 use crate::project::{BUILD, Book, META};
 
 pub const DEFAULT_TEMPLATE: &str = include_str!("template.tex");
@@ -226,18 +226,6 @@ pub fn full_document(book: &Book) -> String {
 // ----------------------------------------------------------------------
 
 /// A command that does not flash a console window on Windows.
-fn quiet_command(program: &str) -> Command {
-    let mut cmd = Command::new(program);
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd
-}
-
 fn program_exists(name: &str) -> bool {
     quiet_command(name).arg("--version").status().is_ok()
 }
@@ -268,15 +256,26 @@ pub fn pdf_path(book: &Book) -> PathBuf {
 
 /// Builds the PDF. Blocks until done, so call it from a background thread.
 /// Returns the path of the PDF (a copy next to `book.txt`).
-pub fn build_pdf(book: &Book) -> Result<PathBuf, String> {
+///
+/// A LaTeX installed on the computer is used first (pdflatex, lualatex,
+/// xelatex). Without one, Vwriter uses its own LaTeX, Tectonic: it is
+/// downloaded once (about 15 MB), and on the first PDF it fetches the LaTeX
+/// packages the book needs. After that it works offline. `status` gets short
+/// messages about that first-time download.
+pub fn build_pdf(book: &Book, status: &dyn Fn(String)) -> Result<PathBuf, String> {
     let build = book.root.join(BUILD);
     fs::create_dir_all(&build).map_err(|e| e.to_string())?;
     fs::write(build.join("main.tex"), full_document(book)).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(build.join("main.pdf"));
 
     let engine = ["pdflatex", "lualatex", "xelatex"].into_iter().find(|e| program_exists(e));
+    #[cfg(debug_assertions)]
+    let engine = engine.filter(|_| std::env::var_os("VWRITER_FORCE_TECTONIC").is_none());
     let Some(engine) = engine else {
-        return Err("LaTeX nije instaliran (treba pdflatex, lualatex ili xelatex)".into());
+        let tectonic = tectonic::ensure(status)?;
+        status("building PDF (the first time LaTeX downloads its packages, a few minutes)…".into());
+        tectonic::run(&tectonic, &build)?;
+        return finish(book, &build);
     };
     let args = ["-interaction=nonstopmode", "-halt-on-error", "main.tex"];
     let use_latexmk = !cfg!(windows) && program_exists("latexmk");
@@ -298,17 +297,94 @@ pub fn build_pdf(book: &Book) -> Result<PathBuf, String> {
         }
     }
 
+    finish(book, &build)
+}
+
+/// Checks the LaTeX log and copies the PDF next to book.txt.
+fn finish(book: &Book, build: &Path) -> Result<PathBuf, String> {
     let log = fs::read_to_string(build.join("main.log")).unwrap_or_default();
     let pdf = build.join("main.pdf");
     if let Some(err) = first_log_error(&log) {
-        return Err(format!("LaTeX greška: {err}"));
+        return Err(format!("LaTeX error: {err}"));
     }
     if !pdf.is_file() {
-        return Err("PDF nije napravljen, pogledaj build/main.log".into());
+        return Err("no PDF was made, see build/main.log".into());
     }
     let out = pdf_path(book);
-    fs::copy(&pdf, &out).map_err(|_| "ne mogu da prepišem PDF: zatvori ga u drugom programu pa probaj opet".to_string())?;
+    fs::copy(&pdf, &out).map_err(|_| "cannot overwrite the PDF: close it in the other program and try again".to_string())?;
     Ok(out)
+}
+
+/// Vwriter's own LaTeX, for computers without one.
+mod tectonic {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use crate::net;
+
+    const VERSION: &str = "0.17.0";
+
+    fn archive_name() -> String {
+        if cfg!(windows) {
+            format!("tectonic-{VERSION}-x86_64-pc-windows-msvc.zip")
+        } else if cfg!(target_os = "macos") {
+            format!("tectonic-{VERSION}-x86_64-apple-darwin.tar.gz")
+        } else {
+            format!("tectonic-{VERSION}-x86_64-unknown-linux-musl.tar.gz")
+        }
+    }
+
+    fn program_path() -> PathBuf {
+        let name = if cfg!(windows) { "tectonic.exe" } else { "tectonic" };
+        crate::stats::config_dir().join("tectonic").join(name)
+    }
+
+    /// The Tectonic program, downloaded the first time it is needed.
+    pub fn ensure(status: &dyn Fn(String)) -> Result<PathBuf, String> {
+        if super::program_exists("tectonic") {
+            return Ok(PathBuf::from("tectonic"));
+        }
+        let exe = program_path();
+        if exe.is_file() {
+            return Ok(exe);
+        }
+        status("first PDF: downloading LaTeX (Tectonic, once, ~15 MB)…".into());
+        let dir = exe.parent().expect("has a parent").to_path_buf();
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let archive = dir.join(archive_name());
+        let url = format!(
+            "https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%40{VERSION}/{}",
+            archive_name()
+        );
+        net::download(&url, &archive).map_err(|e| format!("LaTeX is not installed and the {e}"))?;
+        let unpacked = net::unpack(&archive, &dir);
+        let _ = fs::remove_file(&archive);
+        unpacked?;
+        if !exe.is_file() {
+            return Err("Tectonic was not unpacked correctly".into());
+        }
+        Ok(exe)
+    }
+
+    /// Builds build/main.tex into build/main.pdf (Tectonic reruns by itself).
+    pub fn run(exe: &Path, build: &Path) -> Result<(), String> {
+        let out = net::quiet_command(&exe.to_string_lossy())
+            .current_dir(build)
+            .args(["--keep-logs", "--chatter", "minimal", "main.tex"])
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let log = fs::read_to_string(build.join("main.log")).unwrap_or_default();
+        if super::first_log_error(&log).is_some() {
+            return Ok(()); // finish() reports the LaTeX error from the log
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err.lines().find(|l| l.contains("error")).unwrap_or("").trim().to_string();
+        Err(if line.is_empty() { "Tectonic failed (it needs internet the first time)".into() } else { format!("Tectonic: {line}") })
+    }
 }
 
 /// Opens a PDF in the system viewer. On Linux zathura is used when it is
@@ -316,7 +392,7 @@ pub fn build_pdf(book: &Book) -> Result<PathBuf, String> {
 /// viewer process when it can be followed, to avoid opening it twice.
 pub fn open_pdf(path: &Path) -> Result<Option<std::process::Child>, String> {
     if !path.is_file() {
-        return Err("još nema PDF-a: kompajliraj sa Space l".into());
+        return Err("no PDF yet: build it with Space l".into());
     }
     #[cfg(windows)]
     {
@@ -432,7 +508,7 @@ mod tests {
         fs::create_dir_all(book.root.join("images")).unwrap();
         image::RgbaImage::from_pixel(40, 30, image::Rgba([200, 100, 50, 255])).save(book.root.join("images/mapa sjevera.png")).unwrap();
         fs::write(&s2, "Drugi dio.\n***\n![](images/mapa sjevera.png)\nTreći dio.\n").unwrap();
-        let pdf = build_pdf(&book).unwrap();
+        let pdf = build_pdf(&book, &|_| {}).unwrap();
         assert!(pdf.is_file());
         assert_eq!(pdf.file_name().unwrap(), "Probna knjiga.pdf");
         assert!(fs::metadata(&pdf).unwrap().len() > 1000);

@@ -147,6 +147,9 @@ pub fn scene_to_latex(text: &str, first_in_chapter: bool, book_root: &Path) -> S
     let mut parts: Vec<String> = Vec::new();
     let mut need_drop_cap = first_in_chapter;
     for line in text.lines() {
+        if crate::meta::is_meta_line(line) {
+            continue; // plot notes (pov, status, summary) are not printed
+        }
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -198,6 +201,23 @@ pub fn book_body(book: &Book) -> String {
     out
 }
 
+/// The dedication on its own page, centered, in italics. Empty text: nothing.
+pub fn dedication_to_latex(text: &str) -> String {
+    let lines: Vec<String> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !crate::meta::is_meta_line(l) && parse_image(l).is_none())
+        .map(|l| inline_to_latex(l.trim()))
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\\cleardoublepage\\thispagestyle{{empty}}\n\\vspace*{{0.28\\textheight}}\n\
+         \\begin{{center}}\\itshape\n{}\n\\end{{center}}\n\\cleardoublepage\n",
+        lines.join("\\\\[0.6em]\n")
+    )
+}
+
 /// The template of this book (created from the default the first time).
 pub fn template_path(book: &Book) -> PathBuf {
     book.root.join(META).join("template.tex")
@@ -244,6 +264,14 @@ pub fn full_document(book: &Book) -> String {
         }
     };
     let info = book.info();
+    let dedication = dedication_to_latex(&book.dedication());
+    let template = if template.contains("%%DEDICATION%%") {
+        template.replace("%%DEDICATION%%", &dedication)
+    } else {
+        // templates from before 0.3: the dedication goes before the contents
+        let at = template.find("{\\pagestyle{empty}\\tableofcontents").or_else(|| template.find("%%BODY%%")).unwrap_or(0);
+        format!("{}{}\n{}", &template[..at], dedication, &template[at..])
+    };
     template
         .replace("%%TITLE%%", &escape(&info.title))
         .replace("%%AUTHOR%%", &escape(&info.author))
@@ -417,6 +445,21 @@ mod tectonic {
     }
 }
 
+/// Opens any file (a picture) in the program the system uses for it.
+pub fn open_with_system(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!("not found: {}", path.display()));
+    }
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    quiet_command(program).arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// Opens a PDF in the system viewer. On Linux zathura is used when it is
 /// installed (it reloads by itself after every compile). Returns the
 /// viewer process when it can be followed, to avoid opening it twice.
@@ -449,6 +492,16 @@ pub fn open_pdf(path: &Path) -> Result<Option<std::process::Child>, String> {
 mod tests {
     use super::*;
     use crate::project;
+
+    #[test]
+    fn dedication_and_scene_notes_in_the_pdf() {
+        assert_eq!(dedication_to_latex(""), "");
+        assert_eq!(dedication_to_latex("\n  \n"), "", "an empty dedication makes no page");
+        let d = dedication_to_latex("Mojoj majci,\nkoja je čuvala vatru.\n");
+        assert!(d.contains("Mojoj majci,\\\\[0.6em]") && d.contains("\\cleardoublepage"), "{d}");
+        let scene = scene_to_latex("%% pov: Vladis\n%% status: draft\nSnijeg je padao.\n", true, Path::new("/"));
+        assert!(!scene.contains("Vladis") && !scene.contains("draft") && scene.contains("je padao."), "{scene}");
+    }
 
     #[test]
     fn old_templates_get_a_font_block_that_always_works() {

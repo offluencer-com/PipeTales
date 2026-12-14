@@ -20,6 +20,7 @@ use eframe::egui::{
 };
 
 use crate::buffer::{Buffer, Pos};
+use crate::project::FileKind;
 use crate::compile::parse_image;
 use crate::vim::{Mode, Rows};
 
@@ -121,6 +122,8 @@ pub struct TextLayout {
     pub indent: bool,
     /// Highlight "Key:" at the start of lines (character / location sheets).
     pub fields: bool,
+    /// Center short paragraphs (the dedication).
+    pub center: bool,
     /// Height of the visible area, for Ctrl-d / Ctrl-u.
     pub view_height: f32,
 }
@@ -132,10 +135,29 @@ impl TextLayout {
 
     /// Lays out one paragraph (egui caches the result between frames).
     pub fn galley(&self, text: &str) -> Arc<Galley> {
+        self.galley_w(text, self.width)
+    }
+
+    /// The name of a sheet written over its banner: light text, the "# "
+    /// marks hidden unless the cursor is on the line.
+    fn overlay_galley(&self, text: &str, color: Color32, show_marks: bool) -> Arc<Galley> {
+        let size = (self.font_size * 1.9).round();
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = self.width - 48.0;
+        let fmt = |color: Color32| egui::TextFormat { font_id: FontId::proportional(size), color, ..Default::default() };
+        let marks = text.chars().take_while(|&c| c == '#' || c == ' ').count().min(text.len());
+        let mark_color = if show_marks { color.gamma_multiply(0.5) } else { Color32::TRANSPARENT };
+        job.append(&text[..marks], 0.0, fmt(mark_color));
+        job.append(&text[marks..], 0.0, fmt(color));
+        self.ctx.fonts_mut(|f| f.layout_job(job))
+    }
+
+    /// Like `galley`, for a narrower column.
+    fn galley_w(&self, text: &str, width: f32) -> Arc<Galley> {
         let size = self.font_size;
         let spacing = self.spacing;
         let mut job = LayoutJob::default();
-        job.wrap.max_width = self.width;
+        job.wrap.max_width = width;
         let fmt = |size: f32, color: Color32| egui::TextFormat {
             font_id: FontId::proportional(size),
             color,
@@ -143,7 +165,11 @@ impl TextLayout {
             ..Default::default()
         };
         let hashes = text.chars().take_while(|&c| c == '#').count();
-        if (1..=3).contains(&hashes) && text[hashes..].starts_with(' ') {
+        if crate::meta::is_meta_line(text) {
+            // plot notes of a scene: small and quiet
+            let small = (size * 0.72).round();
+            job.append(text, 0.0, fmt(small, theme::t().faint));
+        } else if (1..=3).contains(&hashes) && text[hashes..].starts_with(' ') {
             let big = match hashes {
                 1 => size * 1.6,
                 2 => size * 1.25,
@@ -154,7 +180,7 @@ impl TextLayout {
         } else if self.fields
             && let Some(colon) = field_key_len(text)
         {
-            job.append(&text[..colon], 0.0, fmt(size, theme::t().accent));
+            job.append(&text[..colon], 0.0, fmt((size * 0.86).round(), theme::t().faint));
             job.append(&text[colon..], 0.0, fmt(size, theme::t().text));
         } else {
             let indent = if self.indent && !text.is_empty() { size * 1.5 } else { 0.0 };
@@ -301,7 +327,7 @@ impl Pictures {
         }
     }
 
-    fn failed(&self, path: &Path) -> bool {
+    pub fn failed(&self, path: &Path) -> bool {
         matches!(self.items.get(path), Some(Picture::Failed))
     }
 }
@@ -337,6 +363,74 @@ pub struct Editor<'a> {
     pub painter: &'a Painter,
     pub pictures: &'a mut Pictures,
     pub book_root: &'a Path,
+    pub kind: FileKind,
+    /// Scenes that mention this character / place: (label, file).
+    pub appears: &'a [(String, PathBuf)],
+    /// Filled by `draw`: where the "appears in" scenes were drawn, for clicks.
+    pub links: Vec<(Rect, PathBuf)>,
+}
+
+/// One paragraph of a sheet, placed in sheet coordinates (x from the left
+/// of the text column, y from the top of the sheet).
+struct SheetItem {
+    line: usize,
+    pos: Pos2,
+    block: Block,
+    deco: Deco,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Deco {
+    None,
+    /// "## Heading": a thin line under it.
+    Rule,
+    /// "# Name" written over the banner.
+    Overlay,
+    /// "Role: Protagonist": the value in a coloured chip.
+    Role,
+}
+
+/// Colour of a role chip: protagonists gold, antagonists red, others green.
+fn role_color(value: &str) -> Color32 {
+    let v = value.to_lowercase();
+    if v.contains("antag") || v.contains("villain") || v.contains("negativ") {
+        Color32::from_rgb(0xc0, 0x55, 0x4d)
+    } else if v.contains("protag") || v.contains("main") || v.contains("hero") {
+        theme::t().accent
+    } else if v.trim().is_empty() {
+        Color32::TRANSPARENT
+    } else {
+        Color32::from_rgb(0x6a, 0xa0, 0x72)
+    }
+}
+
+/// "Color: red" or "Color: #8a2b2b" of a house, for the stripe by its banner.
+fn parse_color(value: &str) -> Option<Color32> {
+    let v = value.trim().to_lowercase();
+    if let Some(hex) = v.strip_prefix('#')
+        && hex.len() == 6
+        && let Ok(n) = u32::from_str_radix(hex, 16)
+    {
+        return Some(Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8));
+    }
+    let named = [
+        ("red", 0xa83232),
+        ("crimson", 0x9e1b32),
+        ("orange", 0xd9822b),
+        ("gold", 0xc9a227),
+        ("yellow", 0xd8c13a),
+        ("green", 0x3f8a4a),
+        ("blue", 0x2f5f9e),
+        ("purple", 0x6c3f8f),
+        ("black", 0x222222),
+        ("white", 0xe8e4da),
+        ("grey", 0x8a8a8a),
+        ("gray", 0x8a8a8a),
+        ("silver", 0xb8bcc2),
+        ("brown", 0x7a5232),
+    ];
+    let (_, n) = named.iter().find(|(name, _)| v.contains(name))?;
+    Some(Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, *n as u8))
 }
 
 enum Block {
@@ -385,6 +479,9 @@ impl Editor<'_> {
 
     /// Draws the visible text. Returns what was placed where (for clicks).
     pub fn draw(&mut self, buf: &Buffer, mode: Mode, selection: Option<(Pos, Pos, bool)>, area: Rect) -> Vec<Placed> {
+        if self.kind.is_sheet() && self.layout.width >= 420.0 {
+            return self.draw_sheet(buf, mode, selection, area);
+        }
         let gap = (self.layout.font_size * 0.35).round();
         let left = (area.center().x - self.layout.width / 2.0).round();
         let cur = buf.cursor;
@@ -421,6 +518,7 @@ impl Editor<'_> {
             let origin = pos2(left, y);
             match block {
                 Block::Text(g) => {
+                    let origin = if self.layout.center { pos2((left + (self.layout.width - g.size().x) / 2.0).round(), y) } else { origin };
                     if let Some(sel) = selection {
                         self.draw_selection(buf, line, &g, origin, sel);
                     }
@@ -440,6 +538,280 @@ impl Editor<'_> {
                     self.draw_picture(rect, style, path.as_deref());
                     placed.push(Placed { line, rect: rect.expand2(vec2(0.0, 8.0)), galley: None });
                 }
+            }
+        }
+        placed
+    }
+
+    /// Character, location, house and region files: the picture and the
+    /// facts are laid out like a card. These files are short, so the whole
+    /// sheet is laid out every frame (egui caches the text).
+    fn draw_sheet(&mut self, buf: &Buffer, mode: Mode, selection: Option<(Pos, Pos, bool)>, area: Rect) -> Vec<Placed> {
+        let w = self.layout.width;
+        let fs = self.layout.font_size;
+        let gap = (fs * 0.35).round();
+        let cur = buf.cursor;
+        let n = buf.line_count();
+        let is_pic = |i: usize| i != cur.line && parse_image(buf.line(i)).is_some();
+        let mut items: Vec<SheetItem> = Vec::new();
+        let mut panels: Vec<Rect> = Vec::new();
+        let mut stripe: Option<(Rect, Color32)> = None;
+        let mut y = 0.0;
+        let mut i = 0;
+        while i < n {
+            let text = buf.line(i);
+            if is_pic(i) {
+                let (alt, _) = parse_image(text).unwrap_or_default();
+                match pic_style(alt) {
+                    PicStyle::Portrait => {
+                        // portrait on the left, the name and facts beside it
+                        let p = (fs * 8.6).round().clamp(150.0, 220.0);
+                        let block = self.block(buf, i, cur.line);
+                        let block = match block {
+                            Block::Picture { style, path, .. } => Block::Picture { style, path, size: vec2(p, p) },
+                            b => b,
+                        };
+                        items.push(SheetItem { line: i, pos: pos2(0.0, y), block, deco: Deco::None });
+                        let col_x = p + 30.0;
+                        let col_w = w - col_x;
+                        let mut cy = y + 2.0;
+                        i += 1;
+                        while i < n && !buf.line(i).starts_with("## ") && !is_pic(i) {
+                            let t = buf.line(i);
+                            let g = self.layout.galley_w(t, col_w);
+                            let deco = if field_key_len(t).is_some_and(|c| t[..c].eq_ignore_ascii_case("role:")) { Deco::Role } else { Deco::None };
+                            let h = if t.is_empty() { (fs * 0.6).round() } else { g.size().y };
+                            items.push(SheetItem { line: i, pos: pos2(col_x, cy), block: Block::Text(g), deco });
+                            cy += h + (gap * 0.4).round();
+                            i += 1;
+                        }
+                        y = cy.max(y + p) + gap * 2.0;
+                        continue;
+                    }
+                    PicStyle::Banner => {
+                        let block = self.block(buf, i, cur.line);
+                        let h = match &block {
+                            Block::Picture { size, .. } => size.y,
+                            _ => 0.0,
+                        };
+                        items.push(SheetItem { line: i, pos: pos2(0.0, y), block, deco: Deco::None });
+                        // the name, a few lines below at most, goes over the banner
+                        let mut j = i + 1;
+                        while j < n && buf.line(j).trim().is_empty() && j - i <= 2 {
+                            j += 1;
+                        }
+                        let banner_bottom = y + h;
+                        y = banner_bottom + gap * 2.0;
+                        if j < n && buf.line(j).starts_with("# ") {
+                            let active = j == cur.line;
+                            let g = self.layout.overlay_galley(buf.line(j), Color32::WHITE, active);
+                            let pos = pos2(26.0, banner_bottom - g.size().y - 16.0);
+                            for k in i + 1..j {
+                                // empty lines between: keep them reachable, tiny, under the banner
+                                let g = self.layout.galley_w("", w);
+                                items.push(SheetItem { line: k, pos: pos2(0.0, y), block: Block::Text(g), deco: Deco::None });
+                                y += (fs * 0.5).round();
+                            }
+                            items.push(SheetItem { line: j, pos, block: Block::Text(g), deco: Deco::Overlay });
+                            i = j + 1;
+                            // empty lines right after the name: small
+                            while i < n && buf.line(i).trim().is_empty() && i != cur.line {
+                                let g = self.layout.galley_w("", w);
+                                items.push(SheetItem { line: i, pos: pos2(0.0, y), block: Block::Text(g), deco: Deco::None });
+                                y += (fs * 0.3).round();
+                                i += 1;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                        if self.kind == FileKind::House {
+                            let color = (0..n).find_map(|k| {
+                                let t = buf.line(k);
+                                let c = field_key_len(t)?;
+                                t[..c].eq_ignore_ascii_case("color:").then(|| parse_color(&t[c..])).flatten()
+                            });
+                            if let Some(c) = color {
+                                stripe = Some((Rect::from_min_size(pos2(0.0, banner_bottom - 5.0), vec2(w, 5.0)), c));
+                            }
+                        }
+                        continue;
+                    }
+                    PicStyle::Plain => {}
+                }
+            }
+            // facts: "Key: value" lines next to each other, in two columns
+            if field_key_len(text).is_some() && !text.starts_with('#') {
+                let mut k = i;
+                while k < n && field_key_len(buf.line(k)).is_some() && !buf.line(k).starts_with('#') {
+                    k += 1;
+                }
+                let cols = if w >= 480.0 && k - i >= 3 { 2 } else { 1 };
+                let col_w = ((w - 40.0) - 24.0 * (cols as f32 - 1.0)) / cols as f32;
+                let rows = (k - i).div_ceil(cols);
+                let top = y;
+                y += 14.0;
+                for r in 0..rows {
+                    let mut row_h: f32 = 0.0;
+                    for c in 0..cols {
+                        // fill column by column, like a list
+                        let idx = i + c * rows + r;
+                        if idx >= k {
+                            continue;
+                        }
+                        let t = buf.line(idx);
+                        let g = self.layout.galley_w(t, col_w);
+                        row_h = row_h.max(g.size().y);
+                        let x = 20.0 + c as f32 * (col_w + 24.0);
+                        items.push(SheetItem { line: idx, pos: pos2(x, y), block: Block::Text(g), deco: Deco::None });
+                    }
+                    y += row_h + (gap * 0.3).round();
+                }
+                y += 10.0;
+                panels.push(Rect::from_min_max(pos2(0.0, top), pos2(w, y)));
+                y += gap * 1.5;
+                i = k;
+                continue;
+            }
+            let block = self.block(buf, i, cur.line);
+            let deco = if text.starts_with("## ") {
+                y += gap * 1.5;
+                Deco::Rule
+            } else {
+                Deco::None
+            };
+            let h = Self::height(&block);
+            let x = match &block {
+                Block::Picture { size, .. } => ((w - size.x) / 2.0).round(),
+                _ => 0.0,
+            };
+            items.push(SheetItem { line: i, pos: pos2(x, y), block, deco });
+            y += h + gap;
+            if deco == Deco::Rule {
+                y += (gap * 0.6).round();
+            }
+            i += 1;
+        }
+        let content_h = y;
+
+        // "Appears in": scenes that mention this name
+        let appears_top = y + gap * 2.0;
+        let total_h = if self.appears.is_empty() { content_h } else { appears_top + 34.0 + self.appears.len() as f32 * 26.0 };
+
+        // Scroll: the cursor stays in the middle, but the sheet never leaves
+        // empty space above its top or below its end.
+        let cursor_y = items
+            .iter()
+            .find(|it| it.line == cur.line)
+            .map(|it| match &it.block {
+                Block::Text(g) => it.pos.y + g.pos_from_cursor(TextLayout::cc(cur.col)).center().y,
+                Block::Picture { size, .. } => it.pos.y + size.y / 2.0,
+            })
+            .unwrap_or(0.0);
+        let pad = 48.0;
+        let mut top = area.center().y - cursor_y;
+        if total_h + 2.0 * pad <= area.height() {
+            top = area.top() + pad;
+        } else {
+            top = top.min(area.top() + pad).max(area.bottom() - pad - total_h);
+        }
+        let origin = pos2((area.center().x - w / 2.0).round(), top.round());
+        let visible = area.expand(40.0);
+
+        let t = theme::t();
+        for r in &panels {
+            let r = r.translate(origin.to_vec2());
+            if visible.intersects(r) {
+                self.painter.rect_filled(r, 8.0, t.panel);
+                self.painter.rect_stroke(r, 8.0, Stroke::new(1.0, t.row), StrokeKind::Inside);
+            }
+        }
+        let mut placed = Vec::new();
+        let mut banner_rects: Vec<Rect> = Vec::new();
+        for it in items {
+            let at = origin + it.pos.to_vec2();
+            match it.block {
+                Block::Text(g) => {
+                    let rect = Rect::from_min_size(at, vec2(g.size().x.max(40.0), g.size().y));
+                    if !visible.intersects(rect) {
+                        placed.push(Placed { line: it.line, rect, galley: Some(g) });
+                        continue;
+                    }
+                    if it.deco == Deco::Role
+                        && let Some(c) = field_key_len(buf.line(it.line))
+                    {
+                        let value = &buf.line(it.line)[c..];
+                        let color = role_color(value);
+                        let col0 = buf.line(it.line)[..c].chars().count() + (value.len() - value.trim_start().len());
+                        let a = g.pos_from_cursor(TextLayout::cc(col0)).translate(at.to_vec2());
+                        let b = g.pos_from_cursor(TextLayout::cc(buf.line_len(it.line))).translate(at.to_vec2());
+                        let key_end = g.pos_from_cursor(TextLayout::cc(buf.line(it.line)[..c].chars().count())).translate(at.to_vec2());
+                        if b.left() > a.left() + 2.0 {
+                            let x0 = (a.left() - 8.0).max(key_end.left() + 5.0);
+                            let chip = Rect::from_min_max(pos2(x0, a.top() + 3.0), pos2(b.left() + 9.0, a.bottom() - 2.0));
+                            self.painter.rect_filled(chip, chip.height() / 2.0, color.gamma_multiply(0.22));
+                            self.painter.rect_stroke(chip, chip.height() / 2.0, Stroke::new(1.0, color.gamma_multiply(0.6)), StrokeKind::Inside);
+                        }
+                    }
+                    if it.deco == Deco::Overlay {
+                        // darken the bottom of the banner so the name reads well
+                        if let Some(b) = banner_rects.last() {
+                            let fade = Rect::from_min_max(pos2(b.left(), at.y - 22.0), b.max);
+                            let mut mesh = egui::Mesh::default();
+                            let clear = Color32::from_black_alpha(0);
+                            let dark = Color32::from_black_alpha(150);
+                            mesh.colored_vertex(fade.left_top(), clear);
+                            mesh.colored_vertex(fade.right_top(), clear);
+                            mesh.colored_vertex(fade.right_bottom(), dark);
+                            mesh.colored_vertex(fade.left_bottom(), dark);
+                            mesh.add_triangle(0, 1, 2);
+                            mesh.add_triangle(0, 2, 3);
+                            self.painter.add(mesh);
+                        }
+                        let shadow = self.layout.overlay_galley(buf.line(it.line), Color32::from_black_alpha(170), false);
+                        self.painter.galley(at + vec2(1.5, 1.5), shadow, Color32::BLACK);
+                    }
+                    if let Some(sel) = selection {
+                        self.draw_selection(buf, it.line, &g, at, sel);
+                    }
+                    if it.deco == Deco::Rule {
+                        let yb = rect.bottom() + (gap * 0.4).round();
+                        self.painter.line_segment([pos2(origin.x, yb), pos2(origin.x + w, yb)], Stroke::new(1.0, t.row));
+                    }
+                    self.painter.galley(at, g.clone(), t.text);
+                    if it.line == cur.line {
+                        self.draw_cursor(buf, &g, at, mode);
+                    }
+                    placed.push(Placed { line: it.line, rect, galley: Some(g) });
+                }
+                Block::Picture { style, path, size } => {
+                    let rect = Rect::from_min_size(at, size);
+                    if style == PicStyle::Banner {
+                        banner_rects.push(rect);
+                    }
+                    if visible.intersects(rect) {
+                        self.draw_picture(rect, style, path.as_deref());
+                    }
+                    placed.push(Placed { line: it.line, rect, galley: None });
+                }
+            }
+        }
+        if let Some((r, c)) = stripe {
+            self.painter.rect_filled(r.translate(origin.to_vec2()), 0.0, c);
+        }
+
+        self.links.clear();
+        if !self.appears.is_empty() {
+            let y0 = origin.y + appears_top;
+            self.painter.line_segment([pos2(origin.x, y0), pos2(origin.x + w, y0)], Stroke::new(1.0, t.row));
+            let label = if self.kind == FileKind::Character { "Appears in" } else { "Scenes set here" };
+            self.painter.text(pos2(origin.x, y0 + 18.0), Align2::LEFT_CENTER, label, FontId::proportional(13.0), t.faint);
+            let hover = self.painter.ctx().input(|i| i.pointer.hover_pos());
+            for (k, (name, path)) in self.appears.iter().enumerate() {
+                let r = Rect::from_min_size(pos2(origin.x, y0 + 34.0 + k as f32 * 26.0), vec2(w, 24.0));
+                let hot = hover.is_some_and(|p| r.contains(p));
+                let color = if hot { t.accent } else { t.text.gamma_multiply(0.8) };
+                self.painter.text(pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, name, FontId::proportional(15.0), color);
+                self.links.push((r, path.clone()));
             }
         }
         placed
@@ -498,46 +870,79 @@ impl Editor<'_> {
     }
 
     fn draw_picture(&mut self, rect: Rect, style: PicStyle, path: Option<&Path>) {
-        let round = CornerRadius::same(if style == PicStyle::Portrait { 10 } else { 6 });
-        let tex = path.and_then(|p| self.pictures.get(p, &self.layout.ctx)).map(|t| (t.id(), t.resolution()));
-        match tex {
-            Some((id, [tw, th])) => {
-                // cover: fill the box, cut off what does not fit
-                let (bw, bh) = (rect.width(), rect.height());
-                let (tw, th) = (tw as f32, th as f32);
-                let mut uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-                if style != PicStyle::Plain {
-                    if tw / th > bw / bh {
-                        let keep = (bw / bh) / (tw / th);
-                        uv.min.x = (1.0 - keep) / 2.0;
-                        uv.max.x = 1.0 - uv.min.x;
-                    } else {
-                        let keep = (tw / th) / (bw / bh);
-                        uv.min.y = (1.0 - keep) / 2.0;
-                        uv.max.y = 1.0 - uv.min.y;
-                    }
+        let label = match (path, style) {
+            (Some(p), _) if self.pictures.failed(p) => "picture not found",
+            (Some(_), _) => "",
+            (None, PicStyle::Portrait) => "portrait\ndrop a picture here",
+            (None, PicStyle::Banner) => "banner — drop a picture here",
+            (None, PicStyle::Plain) => "drop a picture here",
+        };
+        let round = if style == PicStyle::Portrait { 10 } else { 6 };
+        paint_picture(self.painter, self.pictures, &self.layout.ctx, rect, path, style != PicStyle::Plain, round, label);
+    }
+}
+
+/// Draws a picture into `rect`. `cover`: fill the box and cut off what does
+/// not fit (portraits, banners, cards); otherwise stretch to the box. With
+/// no picture (yet), a frame with `label` is drawn.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_picture(
+    painter: &Painter,
+    pictures: &mut Pictures,
+    ctx: &egui::Context,
+    rect: Rect,
+    path: Option<&Path>,
+    cover: bool,
+    round: u8,
+    label: &str,
+) {
+    let round = CornerRadius::same(round);
+    let tex = path.and_then(|p| pictures.get(p, ctx)).map(|t| (t.id(), t.resolution()));
+    match tex {
+        Some((id, [tw, th])) => {
+            let (bw, bh) = (rect.width(), rect.height());
+            let (tw, th) = (tw as f32, th as f32);
+            let mut uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+            if cover {
+                if tw / th > bw / bh {
+                    let keep = (bw / bh) / (tw / th);
+                    uv.min.x = (1.0 - keep) / 2.0;
+                    uv.max.x = 1.0 - uv.min.x;
+                } else {
+                    let keep = (tw / th) / (bw / bh);
+                    uv.min.y = (1.0 - keep) / 2.0;
+                    uv.max.y = 1.0 - uv.min.y;
                 }
-                self.painter.add(egui::epaint::RectShape::filled(rect, round, Color32::WHITE).with_texture(id, uv));
-                self.painter.rect_stroke(rect, round, Stroke::new(1.0, theme::t().row), StrokeKind::Outside);
             }
-            None => {
-                self.painter.rect_stroke(rect, round, Stroke::new(1.0, theme::t().faint.gamma_multiply(0.6)), StrokeKind::Inside);
-                let label = match (path, style) {
-                    (Some(p), _) if self.pictures.failed(p) => "picture not found",
-                    (Some(_), _) => "",
-                    (None, PicStyle::Portrait) => "portrait\ndrop a picture here",
-                    (None, PicStyle::Banner) => "banner — drop a picture here",
-                    (None, PicStyle::Plain) => "drop a picture here",
-                };
-                self.painter.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(14.0), theme::t().faint);
-            }
+            painter.add(egui::epaint::RectShape::filled(rect, round, Color32::WHITE).with_texture(id, uv));
+            painter.rect_stroke(rect, round, Stroke::new(1.0, theme::t().row), StrokeKind::Outside);
         }
+        None => {
+            painter.rect_stroke(rect, round, Stroke::new(1.0, theme::t().faint.gamma_multiply(0.6)), StrokeKind::Inside);
+            painter.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(14.0), theme::t().faint);
+        }
+    }
+}
+
+impl Pictures {
+    /// Width and height of a loaded picture (None while it loads).
+    pub fn size_of(&mut self, path: &Path, ctx: &egui::Context) -> Option<Vec2> {
+        self.get(path, ctx).map(|t| {
+            let [w, h] = t.resolution();
+            vec2(w as f32, h as f32)
+        })
     }
 }
 
 /// Character column under a mouse click, if it hit a paragraph.
 pub fn hit_test(placed: &[Placed], pos: Pos2) -> Option<Pos> {
-    let p = placed.iter().find(|p| p.rect.y_range().contains(pos.y))?;
+    // a paragraph under the pointer, else one at the same height (sheets
+    // have paragraphs side by side; text has them one under another)
+    let p = placed
+        .iter()
+        .find(|p| p.rect.contains(pos))
+        .or_else(|| placed.iter().find(|p| p.rect.y_range().contains(pos.y) && p.rect.left() <= pos.x))
+        .or_else(|| placed.iter().find(|p| p.rect.y_range().contains(pos.y)))?;
     let col = match &p.galley {
         Some(g) => usize::from(g.cursor_from_pos(pos - p.rect.min).index),
         None => 0,

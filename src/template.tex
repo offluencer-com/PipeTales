@@ -1,7 +1,7 @@
 % Vwriter LaTeX template (based on the Metanoja main.tex).
 % A copy of this file lives in <book>/.vwriter/template.tex: edit that copy
 % to change the look of your PDF. Vwriter fills in title, author, date and the
-% book text where the marked lines are.
+% book text and the dedication where the marked lines are.
 \documentclass[12pt,openany]{book}
 
 % ------------------------------------------------
@@ -107,7 +107,7 @@
 % ------------------------------------------------
 
 \usepackage{titletoc}
-\renewcommand{\contentsname}{Sadržaj}
+\renewcommand{\contentsname}{Contents}
 
 \titlecontents{chapter}
     [0pt]
@@ -198,6 +198,8 @@
 \pagestyle{empty}
 
 \maketitle
+
+%%DEDICATION%%
 
 {\pagestyle{empty}\tableofcontents\thispagestyle{empty}\clearpage}
 

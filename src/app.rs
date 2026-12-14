@@ -14,6 +14,8 @@ use eframe::egui::{self, Align2, Event, FontId, MouseWheelUnit, Pos2, Rect, View
 use crate::buffer::{Buffer, Pos};
 use crate::compile::{self, parse_image};
 use crate::input::{InputResult, LineInput};
+use crate::map::{MapEvent, MapView};
+use crate::plot::{Board, BoardEvent};
 use crate::project::{self, Book, FileKind};
 use crate::settings::{self, Change, Settings};
 use crate::stats::{self, Config, Daily, count_words};
@@ -28,6 +30,13 @@ const AUTOSAVE_AFTER: Duration = Duration::from_millis(800);
 const LEADER_WAIT: Duration = Duration::from_millis(650);
 /// Height of the two buttons (update, settings) under the tree.
 const FOOTER_H: f32 = 44.0;
+
+/// What the big area right of the tree shows.
+enum Page {
+    Text,
+    Plot(Board),
+    Map(MapView),
+}
 
 /// News from the background PDF build.
 enum CompileMsg {
@@ -70,8 +79,14 @@ pub struct App {
     /// Where a mouse drag started in the text (for selecting with the mouse).
     drag_from: Option<(Pos2, Pos)>,
     scroll_acc: f32,
-    /// Book title (from book.txt), shown at the top of the tree.
+    /// Book title and author (from book.txt), shown at the top of the tree.
     title: String,
+    author: String,
+    page: Page,
+    /// Scenes that mention the open character / place.
+    appears: Vec<(String, PathBuf)>,
+    /// Where those scenes were drawn, for clicks.
+    links: Vec<(Rect, PathBuf)>,
     #[cfg(debug_assertions)]
     script: Option<crate::script::Script>,
     #[cfg(debug_assertions)]
@@ -164,6 +179,10 @@ impl App {
             drag_from: None,
             scroll_acc: 0.0,
             title: String::new(),
+            author: String::new(),
+            page: Page::Text,
+            appears: Vec::new(),
+            links: Vec::new(),
             #[cfg(debug_assertions)]
             script: crate::script::Script::from_env(),
             #[cfg(debug_assertions)]
@@ -171,7 +190,7 @@ impl App {
         };
         app.recount_all();
         app.daily = Daily::load(&app.book.root, app.total_words());
-        app.title = app.book.info().title;
+        app.read_book_info();
 
         let last = app.config.file.clone().filter(|f| f.is_file() && f.starts_with(&app.book.root));
         match last {
@@ -224,8 +243,103 @@ impl App {
         self.file_mtime = mtime(path);
         self.file = Some(path.to_path_buf());
         self.config.file = self.file.clone();
+        self.appears = if matches!(self.kind, FileKind::Character | FileKind::Location | FileKind::Region) {
+            self.find_mentions(path)
+        } else {
+            Vec::new()
+        };
         let name = project::display_name(path, false);
         ctx.send_viewport_cmd(ViewportCommand::Title(format!("{name} — Vwriter")));
+    }
+
+    fn read_book_info(&mut self) {
+        let info = self.book.info();
+        self.title = info.title;
+        self.author = info.author;
+    }
+
+    /// Scenes that mention a character or place: its name (without the
+    /// last letter of longer names, so "Nikitom" and "Golgoroda" count).
+    fn find_mentions(&self, path: &Path) -> Vec<(String, PathBuf)> {
+        let name = project::display_name(path, false);
+        let Some(first) = name.split_whitespace().find(|w| w.chars().count() >= 3 && !["House", "Kuća", "Kralj", "King"].contains(w)) else {
+            return Vec::new();
+        };
+        let n = first.chars().count();
+        let stem: String = if n > 4 { first.chars().take(n - 1).collect() } else { first.to_string() };
+        let mut out = Vec::new();
+        for (chapter, scenes) in self.book.chapters() {
+            for scene in scenes {
+                let text = if self.file.as_deref() == Some(scene.as_path()) { self.buf.to_text() } else { fs::read_to_string(&scene).unwrap_or_default() };
+                let found = text
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|w| w.starts_with(&stem) && w.chars().count() <= stem.chars().count() + 4);
+                if found {
+                    out.push((format!("{chapter}  ›  {}", project::display_name(&scene, false)), scene));
+                }
+            }
+        }
+        out
+    }
+
+    /// Reloads the open file from disk after the plot board changed it.
+    fn reload_open_file(&mut self) {
+        let Some(f) = self.file.clone() else { return };
+        if let Ok(text) = fs::read_to_string(&f) {
+            let cur = self.buf.cursor;
+            self.buf = Buffer::from_text(&text);
+            self.buf.cursor = self.buf.clamp(cur, false);
+            self.vim.reset();
+            self.saved_version = self.buf.version;
+            self.seen_version = self.buf.version;
+            self.file_mtime = mtime(&f);
+        }
+    }
+
+    fn open_page(&mut self, plot: bool) {
+        self.save();
+        self.page = if plot { Page::Plot(Board::load(&self.book, self.file.as_deref())) } else { Page::Map(MapView::load(&self.book)) };
+        self.tree.focused = false;
+    }
+
+    fn board_events(&mut self, events: Vec<BoardEvent>, ctx: &egui::Context) {
+        for ev in events {
+            match ev {
+                BoardEvent::Open(p) => {
+                    self.page = Page::Text;
+                    self.open_file(&p, ctx);
+                }
+                BoardEvent::Close => self.page = Page::Text,
+                BoardEvent::Changed(p) => {
+                    if self.file.as_deref() == Some(p.as_path()) {
+                        self.reload_open_file();
+                    }
+                }
+                BoardEvent::Reordered => self.tree.refresh(&self.book),
+                BoardEvent::Message(m) => self.say(m),
+                BoardEvent::Action(a) => self.run_action(a, ctx),
+            }
+        }
+    }
+
+    fn map_events(&mut self, events: Vec<MapEvent>, ctx: &egui::Context) {
+        for ev in events {
+            match ev {
+                MapEvent::Open(p) => {
+                    self.page = Page::Text;
+                    self.open_file(&p, ctx);
+                }
+                MapEvent::OpenPicture(p) => {
+                    if let Err(e) = compile::open_with_system(&p) {
+                        self.say(e);
+                    }
+                }
+                MapEvent::Close => self.page = Page::Text,
+                MapEvent::Changed => self.tree.refresh(&self.book),
+                MapEvent::Message(m) => self.say(m),
+                MapEvent::Action(a) => self.run_action(a, ctx),
+            }
+        }
     }
 
     fn close_file(&mut self) {
@@ -246,7 +360,7 @@ impl App {
                 self.saved_version = self.buf.version;
                 self.file_mtime = mtime(f);
                 if f.ends_with(project::BOOK_FILE) {
-                    self.title = self.book.info().title;
+                    self.read_book_info();
                 }
             }
             Err(e) => {
@@ -307,7 +421,7 @@ impl App {
                 self.daily = Daily::load(&self.book.root, self.total_words());
                 self.config.save();
                 ctx.send_viewport_cmd(ViewportCommand::Title("Vwriter".into()));
-                self.title = self.book.info().title;
+                self.read_book_info();
                 self.say(format!("book: {}", self.title));
             }
             Err(e) => self.say(format!("cannot open the book: {e}")),
@@ -481,6 +595,8 @@ impl App {
             K::S => Action::Save,
             K::G => Action::EditGoal,
             K::O => Action::OpenBook,
+            K::B if shift => Action::PlotBoard,
+            K::M if shift => Action::Map,
             K::Q => Action::Quit,
             K::H => {
                 self.tree.open = true;
@@ -547,6 +663,17 @@ impl App {
             let events = self.tree.handle_key(&self.book, k);
             self.tree_events(events, ctx);
             return;
+        }
+        match &mut self.page {
+            Page::Plot(board) => {
+                let events = board.handle_key(&self.book, k);
+                return self.board_events(events, ctx);
+            }
+            Page::Map(map) => {
+                let events = map.handle_key(&self.book, k);
+                return self.map_events(events, ctx);
+            }
+            Page::Text => {}
         }
         let mut actions = Vec::new();
         self.vim.handle_key(&mut self.buf, layout, k, &mut actions);
@@ -651,6 +778,14 @@ impl App {
                 let root = self.book.root.to_string_lossy().to_string();
                 self.book_input = Some(LineInput::new("book folder:", &root));
             }
+            Action::PlotBoard => match self.page {
+                Page::Plot(_) => self.page = Page::Text,
+                _ => self.open_page(true),
+            },
+            Action::Map => match self.page {
+                Page::Map(_) => self.page = Page::Text,
+                _ => self.open_page(false),
+            },
             Action::Yank(text) => ctx.copy_text(text),
             Action::Message(m) => self.say(m),
             Action::SetGoal(g) => {
@@ -664,7 +799,9 @@ impl App {
     fn tree_events(&mut self, events: Vec<TreeEvent>, ctx: &egui::Context) {
         for ev in events {
             match ev {
+                TreeEvent::OpenMap => self.open_page(false),
                 TreeEvent::Open(p) => {
+                    self.page = Page::Text;
                     self.open_file(&p, ctx);
                     self.tree.focused = false;
                 }
@@ -699,6 +836,10 @@ impl App {
             i.paste(text);
         } else if self.tree.open && self.tree.focused {
             self.tree.paste_text(text);
+        } else if let Page::Plot(b) = &mut self.page {
+            b.paste(text);
+        } else if let Page::Map(m) = &mut self.page {
+            m.paste(text);
         } else if self.file.is_some() {
             self.vim.paste_text(&mut self.buf, text);
         }
@@ -713,7 +854,10 @@ impl App {
     }
 
     fn editor_has_keys(&self) -> bool {
-        self.goal_input.is_none() && self.book_input.is_none() && !(self.tree.open && self.tree.focused)
+        self.goal_input.is_none()
+            && self.book_input.is_none()
+            && !(self.tree.open && self.tree.focused)
+            && matches!(self.page, Page::Text)
     }
 
     fn handle_input(&mut self, ctx: &egui::Context, layout: &mut TextLayout, editor_area: Rect) {
@@ -750,9 +894,19 @@ impl App {
                         }
                     }
                 }
-                Event::MouseWheel { unit, delta, .. } => {
+                Event::MouseWheel { unit, delta, modifiers, .. } => {
                     let pointer_in_editor = ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| editor_area.contains(p));
-                    if pointer_in_editor && self.file.is_some() {
+                    let px = match unit {
+                        MouseWheelUnit::Point => delta,
+                        MouseWheelUnit::Line => delta * 40.0,
+                        MouseWheelUnit::Page => delta * layout.view_height,
+                    };
+                    if pointer_in_editor && let Page::Plot(b) = &mut self.page {
+                        // Shift + wheel scrolls sideways
+                        b.scroll_by(if modifiers.shift { vec2(px.y, px.x) } else { px });
+                    } else if pointer_in_editor && let Page::Map(m) = &mut self.page {
+                        m.scroll_by(px.y);
+                    } else if pointer_in_editor && self.file.is_some() {
                         let lh = layout.line_height();
                         let dy = match unit {
                             MouseWheelUnit::Point => delta.y,
@@ -779,10 +933,12 @@ impl App {
             (p.primary_clicked(), p.primary_pressed(), p.primary_down(), p.button_double_clicked(egui::PointerButton::Primary), p.interact_pos())
         });
         if clicked && let Some(pos) = pos {
-            self.click(pos, ctx);
+            self.click(pos, double, ctx);
         }
         let in_text = |app: &Self, p: Pos2| {
-            app.file.is_some() && editor_area.contains(p) && !app.counter_rect.contains(p) && !(app.tree.open && app.tree_rect.contains(p))
+            matches!(app.page, Page::Text)
+                && app.file.is_some()
+                && editor_area.contains(p) && !app.counter_rect.contains(p) && !(app.tree.open && app.tree_rect.contains(p))
         };
         if let Some(pos) = pos.filter(|&p| in_text(self, p)) {
             if pressed {
@@ -804,11 +960,30 @@ impl App {
         }
 
         for f in dropped {
-            self.drop_picture(f.path());
+            if let Page::Map(_) = self.page {
+                self.drop_on_map(f.path());
+            } else {
+                self.drop_picture(f.path());
+            }
         }
     }
 
-    fn click(&mut self, pos: Pos2, ctx: &egui::Context) {
+    fn drop_on_map(&mut self, source: &Path) {
+        if !project::is_image_file(source) {
+            return self.say("that is not a picture (png, jpg, webp)".into());
+        }
+        let rel = match project::import_image(&self.book, source) {
+            Ok(r) => r,
+            Err(e) => return self.say(format!("cannot copy the picture: {e}")),
+        };
+        if let Page::Map(m) = &mut self.page
+            && let Err(e) = m.picture_dropped(&self.book, &rel)
+        {
+            self.say(format!("cannot save the picture: {e}"));
+        }
+    }
+
+    fn click(&mut self, pos: Pos2, double: bool, ctx: &egui::Context) {
         if self.counter_rect.contains(pos) {
             return self.run_action(Action::EditGoal, ctx);
         }
@@ -830,6 +1005,20 @@ impl App {
             return self.tree_events(events, ctx);
         }
         self.tree.focused = false;
+        match &mut self.page {
+            Page::Plot(b) => {
+                let events = b.click(pos, double);
+                return self.board_events(events, ctx);
+            }
+            Page::Map(m) => {
+                let events = m.click(&self.book, pos, double);
+                return self.map_events(events, ctx);
+            }
+            Page::Text => {}
+        }
+        if let Some((_, path)) = self.links.iter().find(|(r, _)| r.contains(pos)).cloned() {
+            return self.open_file(&path, ctx);
+        }
         if self.file.is_some()
             && let Some(p) = view::hit_test(&self.placed, pos)
         {
@@ -945,10 +1134,27 @@ impl App {
         let painter = ui.painter().clone();
         painter.rect_filled(full, 0.0, theme::t().bg);
 
-        if self.file.is_some() {
+        if let Page::Plot(b) = &mut self.page {
+            self.placed.clear();
+            self.links.clear();
+            b.draw(&painter, area);
+        } else if let Page::Map(m) = &mut self.page {
+            self.placed.clear();
+            self.links.clear();
+            m.draw(&painter, &mut self.pictures, &layout.ctx, &self.book.root, area);
+        } else if self.file.is_some() {
             let selection = self.vim.selection(&self.buf);
-            let mut editor = Editor { layout, painter: &painter, pictures: &mut self.pictures, book_root: &self.book.root };
+            let mut editor = Editor {
+                layout,
+                painter: &painter,
+                pictures: &mut self.pictures,
+                book_root: &self.book.root,
+                kind: self.kind,
+                appears: &self.appears,
+                links: Vec::new(),
+            };
             self.placed = editor.draw(&self.buf, self.vim.mode, selection, area);
+            self.links = editor.links;
         } else {
             self.placed.clear();
             painter.text(area.center(), Align2::CENTER_CENTER, "space e", FontId::proportional(16.0), theme::t().faint);
@@ -960,7 +1166,9 @@ impl App {
                 panel.draw(&painter, list, &self.config);
             } else {
                 let open = self.file.clone();
-                self.tree.draw(&painter, list, &self.title, open.as_deref());
+                let words = group_thousands(self.total_words());
+                let subtitle = if self.author.is_empty() { format!("{words} words") } else { format!("{} · {words} words", self.author) };
+                self.tree.draw(&painter, list, &self.book, &self.title, &subtitle, open.as_deref());
             }
             self.draw_footer(&painter);
         } else {
@@ -1055,7 +1263,8 @@ impl eframe::App for App {
             font_size: self.config.font_size,
             spacing: self.config.line_spacing,
             indent: self.kind == FileKind::Scene,
-            fields: matches!(self.kind, FileKind::Character | FileKind::Location),
+            fields: self.kind.is_sheet(),
+            center: self.kind == FileKind::Dedication,
             view_height: area.height(),
         };
 
@@ -1068,7 +1277,8 @@ impl eframe::App for App {
         let area = Rect::from_min_max(pos2(full.left() + tree_w, full.top()), full.max);
         layout.width = self.config.width.min(area.width() - 80.0).max(120.0);
         layout.indent = self.kind == FileKind::Scene;
-        layout.fields = matches!(self.kind, FileKind::Character | FileKind::Location);
+        layout.fields = self.kind.is_sheet();
+        layout.center = self.kind == FileKind::Dedication;
 
         self.timers(&ctx);
         self.draw(ui, full, area, &layout);
@@ -1083,5 +1293,29 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save();
         self.on_exit_save();
+    }
+}
+
+/// 24310 → "24,310"
+fn group_thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn thousands() {
+        assert_eq!(super::group_thousands(0), "0");
+        assert_eq!(super::group_thousands(999), "999");
+        assert_eq!(super::group_thousands(24310), "24,310");
+        assert_eq!(super::group_thousands(1234567), "1,234,567");
     }
 }

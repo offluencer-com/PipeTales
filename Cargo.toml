@@ -1,6 +1,6 @@
 [package]
 name = "vwriter"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Minimal, fast, vim-style writing app for novels"
 license = "MIT"

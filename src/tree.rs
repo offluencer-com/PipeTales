@@ -21,7 +21,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{Align2, Color32, FontId, Painter, Rect, Shape, Stroke, pos2, vec2};
+use eframe::egui::{Align2, Color32, FontFamily, FontId, Painter, Rect, Shape, Stroke, pos2, vec2};
 
 use crate::input::{InputResult, LineInput};
 use crate::project::{self, Book, CHAPTERS, Entry};
@@ -38,6 +38,8 @@ pub enum TreeEvent {
     Changed,
     Message(String),
     Action(Action),
+    /// The map folder was opened: show the map page.
+    OpenMap,
 }
 
 enum PromptKind {
@@ -63,6 +65,28 @@ pub struct Tree {
     pending: String,
     /// Row rectangles from the last frame, for mouse clicks.
     rows: Vec<(Rect, usize)>,
+}
+
+/// Name of the small icon font (Lucide icons, ISC licence).
+pub const ICONS: &str = "icons";
+
+/// Icon of a main folder or file of the book (Lucide code points).
+fn icon_for(e: &Entry) -> Option<char> {
+    let name = e.file_name.to_lowercase();
+    Some(match name.as_str() {
+        project::CHAPTERS => '\u{e05f}',             // book-open
+        project::DEDICATION_FILE => '\u{e0be}',      // feather
+        project::BOOK_FILE => '\u{e0f9}',            // info
+        project::IDEAS => '\u{e1c2}',                // lightbulb
+        project::WORLDBUILD => '\u{e0e8}',           // globe
+        "characters" | "likovi" => '\u{e19f}',       // user
+        "locations" | "lokacije" => '\u{e111}',      // map-pin
+        "houses" | "kuce" | "kuće" | "factions" => '\u{e158}', // shield
+        "lore" => '\u{e2ed}',                        // scroll
+        project::MAP => '\u{e110}',                  // map
+        _ if e.is_dir => '\u{e0d7}',                 // folder
+        _ => return None,
+    })
 }
 
 const ROW_H: f32 = 25.0;
@@ -220,6 +244,8 @@ impl Tree {
                 " lv" => ev.push(TreeEvent::Action(Action::ViewPdf)),
                 " g" => ev.push(TreeEvent::Action(Action::EditGoal)),
                 " o" => ev.push(TreeEvent::Action(Action::OpenBook)),
+                " p" => ev.push(TreeEvent::Action(Action::PlotBoard)),
+                " m" => ev.push(TreeEvent::Action(Action::Map)),
                 " q" => ev.push(TreeEvent::Action(Action::Quit)),
                 "gg" => self.selected = 0,
                 _ if seq.starts_with(" l") => ev.push(TreeEvent::Action(Action::Compile)),
@@ -241,7 +267,11 @@ impl Tree {
             }
             'o' | 'l' => {
                 if let Some(e) = sel {
-                    if e.is_dir {
+                    if e.is_dir && c == 'o' && e.path == book.map_dir() {
+                        self.expanded.insert(e.path);
+                        self.refresh(book);
+                        ev.push(TreeEvent::OpenMap);
+                    } else if e.is_dir {
                         if c == 'l' || !self.expanded.remove(&e.path) {
                             self.expanded.insert(e.path);
                         }
@@ -414,19 +444,22 @@ impl Tree {
     // Drawing
     // ------------------------------------------------------------------
 
-    pub fn draw(&mut self, painter: &Painter, rect: Rect, title: &str, open_file: Option<&Path>) {
+    pub fn draw(&mut self, painter: &Painter, rect: Rect, book: &Book, title: &str, subtitle: &str, open_file: Option<&Path>) {
         painter.rect_filled(rect, 0.0, theme::t().panel);
         let font = FontId::proportional(FONT);
-        painter.text(
-            pos2(rect.left() + 16.0, rect.top() + 22.0),
-            Align2::LEFT_CENTER,
-            title,
-            FontId::proportional(13.0),
-            theme::t().faint,
-        );
-        let top = rect.top() + 44.0;
+        // the book's title, so it is always clear which book this is
+        let t = theme::t();
+        let title_g = painter.layout(title.to_string(), FontId::proportional(20.0), t.accent, rect.width() - 32.0);
+        let title_h = title_g.size().y.min(52.0);
+        painter.with_clip_rect(Rect::from_min_size(rect.min, vec2(rect.width(), 16.0 + title_h)))
+            .galley(pos2(rect.left() + 16.0, rect.top() + 14.0), title_g, t.accent);
+        let sub_y = rect.top() + 14.0 + title_h + 10.0;
+        painter.with_clip_rect(rect).text(pos2(rect.left() + 16.0, sub_y), Align2::LEFT_CENTER, subtitle, FontId::proportional(12.5), t.faint);
+        painter.line_segment([pos2(rect.left() + 16.0, sub_y + 16.0), pos2(rect.right() - 16.0, sub_y + 16.0)], Stroke::new(1.0, t.row));
+        let top = sub_y + 26.0;
         let prompt_h = if self.prompt.is_some() { 40.0 } else { 0.0 };
-        let visible = (((rect.bottom() - prompt_h - top) / ROW_H).floor() as usize).max(1);
+        // the "worldcraft" line takes about one row
+        let visible = (((rect.bottom() - prompt_h - top) / ROW_H).floor() as usize).saturating_sub(1).max(1);
         if self.selected < self.scroll {
             self.scroll = self.selected;
         }
@@ -437,9 +470,26 @@ impl Tree {
 
         self.rows.clear();
         let clip_path = self.clip.as_ref().map(|c| c.0.clone());
-        for (row, idx) in (self.scroll..self.items.len()).take(visible).enumerate() {
+        let list = painter.with_clip_rect(Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), rect.bottom() - prompt_h)));
+        let painter = &list;
+        let mut extra = 0.0;
+        let wb = book.root.join(project::WORLDBUILD);
+        for (row, idx) in (self.scroll..self.items.len()).take(visible + 1).enumerate() {
             let item = &self.items[idx];
-            let y = top + row as f32 * ROW_H;
+            // a line between the manuscript and everything else
+            let worldcraft_start = item.depth == 0
+                && !project::is_manuscript(&book.root, &item.entry.path)
+                && (idx == 0 || self.items[..idx].iter().filter(|i| i.depth == 0).all(|i| project::is_manuscript(&book.root, &i.entry.path)));
+            if worldcraft_start {
+                let y = top + row as f32 * ROW_H + extra + 6.0;
+                painter.line_segment([pos2(rect.left() + 16.0, y + 8.0), pos2(rect.right() - 16.0, y + 8.0)], Stroke::new(1.0, t.row));
+                let label = painter.layout_no_wrap("WORLDCRAFT".into(), FontId::proportional(11.0), t.faint);
+                let lr = Rect::from_min_size(pos2(rect.left() + 22.0, y + 8.0 - label.size().y / 2.0), label.size()).expand2(vec2(6.0, 0.0));
+                painter.rect_filled(lr, 0.0, t.panel);
+                painter.galley(lr.min + vec2(6.0, 0.0), label, t.faint);
+                extra += 24.0;
+            }
+            let y = top + row as f32 * ROW_H + extra;
             let row_rect = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), ROW_H));
             self.rows.push((row_rect, idx));
             if idx == self.selected {
@@ -449,6 +499,7 @@ impl Tree {
             let x = rect.left() + 18.0 + item.depth as f32 * 16.0;
             let cy = y + ROW_H / 2.0;
             let is_open_file = open_file == Some(item.entry.path.as_path());
+            let icon = if item.depth == 0 || item.entry.path.parent() == Some(wb.as_path()) { icon_for(&item.entry) } else { None };
             if item.entry.is_dir {
                 let open = self.expanded.contains(&item.entry.path);
                 let s = 4.0;
@@ -471,10 +522,16 @@ impl Tree {
                 theme::t().text.gamma_multiply(0.85)
             };
             let name = item.entry.display_name();
-            let max_w = rect.right() - x - 22.0;
+            let mut tx = x + 12.0;
+            if let Some(ch) = icon {
+                let ic = if is_open_file { t.accent } else { t.faint };
+                painter.text(pos2(tx + 1.0, cy), Align2::LEFT_CENTER, ch.to_string(), FontId::new(14.0, FontFamily::Name(ICONS.into())), ic);
+                tx += 22.0;
+            }
+            let max_w = rect.right() - tx - 10.0;
             let galley = painter.layout(name, font.clone(), color, f32::INFINITY);
-            let clipped = painter.with_clip_rect(Rect::from_min_max(pos2(x, y), pos2(x + 12.0 + max_w, y + ROW_H)));
-            clipped.galley(pos2(x + 12.0, cy - galley.size().y / 2.0), galley, color);
+            let clipped = painter.with_clip_rect(Rect::from_min_max(pos2(x, y), pos2(tx + max_w, y + ROW_H)).intersect(painter.clip_rect()));
+            clipped.galley(pos2(tx, cy - galley.size().y / 2.0), galley, color);
         }
 
         if let Some((_, input)) = &self.prompt {

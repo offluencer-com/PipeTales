@@ -5,12 +5,15 @@
 //!   chapters/            one folder per chapter (the folder name is the chapter title)
 //!     Polazak/           scenes are .txt files inside it
 //!       Jutro.txt
-//!   ideas/               free notes, may contain images
+//!   dedication.txt       printed on its own page after the title page
+//!   book.txt             title, author, date for the PDF
+//!   ideas/               free notes, may contain images     ("worldcraft" in the tree)
 //!   worldbuild/
 //!     characters/        new files get the character template (portrait)
 //!     locations/         new files get the location template (banner)
+//!     houses/            new files get the house template (banner, sigil colour)
 //!     lore/
-//!   book.txt             title, author, date for the PDF
+//!     map/               region cards; the world map picture is in map/.world-map
 //!   images/              pictures dropped into the app are copied here
 //!   build/               LaTeX output
 //!   .vwriter/            app data: trash, daily word log, LaTeX template
@@ -29,6 +32,10 @@ pub const CHAPTERS: &str = "chapters";
 pub const IDEAS: &str = "ideas";
 pub const WORLDBUILD: &str = "worldbuild";
 pub const BOOK_FILE: &str = "book.txt";
+pub const DEDICATION_FILE: &str = "dedication.txt";
+pub const MAP: &str = "map";
+/// Inside the map folder: the path of the big world map picture.
+pub const WORLD_MAP_FILE: &str = ".world-map";
 pub const META: &str = ".vwriter";
 pub const IMAGES: &str = "images";
 pub const BUILD: &str = "build";
@@ -41,8 +48,20 @@ pub enum FileKind {
     Scene,
     Character,
     Location,
+    House,
+    /// A region or city card in `worldbuild/map`.
+    Region,
+    Dedication,
     /// Ideas, lore and anything else.
     Note,
+}
+
+impl FileKind {
+    /// Character, location, house and region files are drawn as sheets
+    /// (picture, name, facts, sections), not as running text.
+    pub fn is_sheet(self) -> bool {
+        matches!(self, FileKind::Character | FileKind::Location | FileKind::House | FileKind::Region)
+    }
 }
 
 /// One item in a folder listing.
@@ -95,11 +114,16 @@ impl Book {
         }
         let wb = root.join(WORLDBUILD);
         // Only create the worldbuild sub-folders for a brand new book, so
-        // ones you deleted on purpose do not come back.
+        // ones you deleted on purpose do not come back. The map is always there.
         if fs::read_dir(&wb)?.next().is_none() {
-            for dir in ["characters", "locations", "lore"] {
+            for dir in ["characters", "locations", "houses", "lore"] {
                 fs::create_dir_all(wb.join(dir))?;
             }
+        }
+        fs::create_dir_all(wb.join(MAP))?;
+        let dedication = root.join(DEDICATION_FILE);
+        if !dedication.exists() {
+            fs::write(&dedication, "")?;
         }
         let book_file = root.join(BOOK_FILE);
         if !book_file.exists() {
@@ -144,6 +168,28 @@ impl Book {
             .collect()
     }
 
+    /// The map folder (`worldbuild/map`).
+    pub fn map_dir(&self) -> PathBuf {
+        self.root.join(WORLDBUILD).join(MAP)
+    }
+
+    /// The world map picture, as written in the book (relative path).
+    pub fn world_map(&self) -> Option<String> {
+        let text = fs::read_to_string(self.map_dir().join(WORLD_MAP_FILE)).ok()?;
+        let p = text.trim();
+        (!p.is_empty()).then(|| p.to_string())
+    }
+
+    pub fn set_world_map(&self, rel: &str) -> io::Result<()> {
+        fs::create_dir_all(self.map_dir())?;
+        crate::stats::write_atomic(&self.map_dir().join(WORLD_MAP_FILE), format!("{rel}\n").as_bytes())
+    }
+
+    /// The dedication text (empty when there is none).
+    pub fn dedication(&self) -> String {
+        fs::read_to_string(self.root.join(DEDICATION_FILE)).unwrap_or_default()
+    }
+
     /// All scene files of the book, in order.
     pub fn scene_files(&self) -> Vec<PathBuf> {
         self.chapters().into_iter().flat_map(|(_, s)| s).collect()
@@ -156,7 +202,8 @@ impl Book {
     /// True for the folders and files the tree must never delete or rename.
     pub fn is_protected(&self, path: &Path) -> bool {
         path == self.root
-            || [CHAPTERS, IDEAS, WORLDBUILD, BOOK_FILE].iter().any(|n| path == self.root.join(n))
+            || [CHAPTERS, IDEAS, WORLDBUILD, BOOK_FILE, DEDICATION_FILE].iter().any(|n| path == self.root.join(n))
+            || path == self.map_dir()
     }
 
     /// True for a chapter folder (a folder directly inside `chapters/`).
@@ -165,18 +212,30 @@ impl Book {
     }
 }
 
+/// True for top-level entries that belong to the manuscript (above the
+/// "worldcraft" line in the tree).
+pub fn is_manuscript(root: &Path, path: &Path) -> bool {
+    [CHAPTERS, DEDICATION_FILE, BOOK_FILE].iter().any(|n| path == root.join(n))
+}
+
 /// Kind of a file from where it lives in the book.
 pub fn kind_of(root: &Path, path: &Path) -> FileKind {
     let Ok(rel) = path.strip_prefix(root) else { return FileKind::Note };
     let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
     match parts.first().map(String::as_str) {
         Some(CHAPTERS) => FileKind::Scene,
+        Some(DEDICATION_FILE) if parts.len() == 1 => FileKind::Dedication,
         Some(WORLDBUILD) => {
             let folders = &parts[..parts.len().saturating_sub(1)];
-            if folders.iter().any(|p| p == "characters" || p == "likovi") {
+            let has = |names: &[&str]| folders.iter().any(|p| names.contains(&p.as_str()));
+            if has(&["characters", "likovi"]) {
                 FileKind::Character
-            } else if folders.iter().any(|p| p == "locations" || p == "lokacije") {
+            } else if has(&["locations", "lokacije"]) {
                 FileKind::Location
+            } else if has(&["houses", "kuce", "kuće", "factions"]) {
+                FileKind::House
+            } else if folders.get(1).map(String::as_str) == Some(MAP) {
+                FileKind::Region
             } else {
                 FileKind::Note
             }
@@ -189,6 +248,7 @@ pub fn kind_of(root: &Path, path: &Path) -> FileKind {
 pub fn template(kind: FileKind, name: &str) -> String {
     match kind {
         FileKind::Scene => String::new(),
+        FileKind::Dedication => String::new(),
         FileKind::Note => format!("# {name}\n\n"),
         FileKind::Character => format!(
             "![portrait]()\n\n# {name}\n\nRole: \nAge: \nHouse: \nOrigin: \nOccupation: \n\n\
@@ -196,9 +256,19 @@ pub fn template(kind: FileKind, name: &str) -> String {
              ## Arc\n\n\n## Relationships\n\n"
         ),
         FileKind::Location => format!(
-            "![banner]()\n\n# {name}\n\nKind: \nRegion: \nRuler: \nPopulation: \nClimate: \n\n\
+            "![banner]()\n# {name}\n\nKind: \nRegion: \nRuler: \nPopulation: \nClimate: \n\n\
              ## Description\n\n\n## History\n\n\n## Significance to the Story\n\n\n\
              ## Points of Interest\n\n"
+        ),
+        FileKind::House => format!(
+            "![banner]()\n# {name}\n\nWords: \nSigil: \nColor: \nSeat: \nRuler: \nRegion: \nAllies: \nRivals: \n\n\
+             ## Overview\n\n\n## History\n\n\n## Lands and Livelihood\n\n\n## Military\n\n\n\
+             ## Faith and Customs\n\n\n## Notable Members\n\n"
+        ),
+        FileKind::Region => format!(
+            "![banner]()\n# {name}\n\nType: \nRealm: \nRuled by: \nCapital: \nPopulation: \nClimate: \nTerrain: \nResources: \n\n\
+             ## Overview\n\n\n## Geography\n\n\n## History\n\n\n## People and Culture\n\n\n\
+             ## Places of Note\n\n"
         ),
     }
 }
@@ -286,13 +356,15 @@ pub fn list_dir(dir: &Path, is_root: bool) -> Vec<Entry> {
         .collect();
 
     if is_root {
+        // the manuscript first (chapters, dedication, book), then worldcraft
         let rank = |e: &Entry| match e.file_name.as_str() {
             CHAPTERS => 0,
-            IDEAS => 1,
-            WORLDBUILD => 2,
-            BOOK_FILE => 9,
-            _ if e.is_dir => 3,
-            _ => 4,
+            DEDICATION_FILE => 1,
+            BOOK_FILE => 2,
+            IDEAS => 3,
+            WORLDBUILD => 4,
+            _ if e.is_dir => 5,
+            _ => 6,
         };
         entries.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| natural_cmp(&a.file_name, &b.file_name)));
         return entries;
@@ -584,12 +656,24 @@ mod tests {
     fn new_book_has_standard_structure() {
         let root = temp_dir("structure");
         let book = Book::open(&root.join("Moja knjiga")).unwrap();
-        for d in [CHAPTERS, IDEAS, WORLDBUILD, "worldbuild/characters", "worldbuild/locations", "worldbuild/lore"] {
+        for d in [CHAPTERS, IDEAS, WORLDBUILD, "worldbuild/characters", "worldbuild/locations", "worldbuild/houses", "worldbuild/lore", "worldbuild/map"] {
             assert!(book.root.join(d).is_dir(), "{d}");
         }
         assert_eq!(book.info().title, "Moja knjiga");
+        // the manuscript first, then worldcraft
         let top: Vec<String> = list_dir(&book.root, true).into_iter().map(|e| e.file_name).collect();
-        assert_eq!(top, vec!["chapters", "ideas", "worldbuild", "book.txt"]);
+        assert_eq!(top, vec!["chapters", "dedication.txt", "book.txt", "ideas", "worldbuild"]);
+        assert!(is_manuscript(&book.root, &book.root.join(DEDICATION_FILE)));
+        assert!(!is_manuscript(&book.root, &book.root.join(IDEAS)));
+        assert_eq!(book.kind_of(&book.root.join(DEDICATION_FILE)), FileKind::Dedication);
+        assert!(book.is_protected(&book.map_dir()) && book.is_protected(&book.root.join(DEDICATION_FILE)));
+        // an older book gets the map and the dedication, but deleted folders do not come back
+        fs::remove_dir_all(book.root.join("worldbuild/houses")).unwrap();
+        fs::remove_dir_all(book.map_dir()).unwrap();
+        fs::remove_file(book.root.join(DEDICATION_FILE)).unwrap();
+        let book = Book::open(&book.root).unwrap();
+        assert!(book.map_dir().is_dir() && book.root.join(DEDICATION_FILE).is_file());
+        assert!(!book.root.join("worldbuild/houses").exists());
     }
 
     #[test]
@@ -631,8 +715,15 @@ mod tests {
         assert!(text.starts_with("![portrait]()\n\n# Radagast\n"));
         let place = create(&book, &book.root.join("worldbuild/locations"), None, "Vorlje").unwrap();
         assert!(fs::read_to_string(&place).unwrap().starts_with("![banner]()"));
-        let folder = create(&book, &book.root.join("worldbuild"), None, "houses/").unwrap();
+        let folder = create(&book, &book.root.join("worldbuild"), None, "factions/").unwrap();
         assert!(folder.is_dir());
+        let house = create(&book, &book.root.join("worldbuild/houses"), None, "Dront").unwrap();
+        let text = fs::read_to_string(&house).unwrap();
+        assert!(text.starts_with("![banner]()\n# Dront\n") && text.contains("Sigil: ") && text.contains("Color: "));
+        assert_eq!(book.kind_of(&house), FileKind::House);
+        let region = create(&book, &book.map_dir(), None, "Sjever").unwrap();
+        assert!(fs::read_to_string(&region).unwrap().contains("Capital: "));
+        assert_eq!(book.kind_of(&region), FileKind::Region);
         let idea = create(&book, &book.root.join(IDEAS), None, "Misao").unwrap();
         assert_eq!(fs::read_to_string(&idea).unwrap(), "# Misao\n\n");
         assert!(create(&book, &book.root.join(IDEAS), None, "Misao").is_err());

@@ -13,7 +13,7 @@ use crate::project::META;
 /// letter or digit (so "—" alone is not a word). Picture lines are skipped.
 pub fn count_words(text: &str) -> usize {
     text.lines()
-        .filter(|l| !l.trim_start().starts_with("!["))
+        .filter(|l| !l.trim_start().starts_with("![") && !crate::meta::is_meta_line(l))
         .map(|l| l.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count())
         .sum()
 }
@@ -261,6 +261,7 @@ mod tests {
         assert_eq!(count_words("jedan\n\ndva  tri\n"), 3);
         assert_eq!(count_words("Đurđevdan čćžšđ"), 2);
         assert_eq!(count_words("![portrait](images/a.png)\nIme"), 1);
+        assert_eq!(count_words("%% pov: Vladis\n%% summary: four words right here\nJedna dvije"), 2);
     }
 
     #[test]

@@ -62,6 +62,9 @@ pub fn apply_fonts(ctx: &egui::Context, config: &Config) {
     }
     fonts.families.insert(FontFamily::Proportional, family.clone());
     fonts.families.insert(FontFamily::Monospace, family);
+    // icons of the tree (Lucide, 12 icons, 5 KB)
+    fonts.font_data.insert(crate::tree::ICONS.into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/LucideIcons.ttf"))));
+    fonts.families.insert(FontFamily::Name(crate::tree::ICONS.into()), vec![crate::tree::ICONS.into()]);
     ctx.set_fonts(fonts);
 }
 

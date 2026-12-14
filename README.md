@@ -49,12 +49,15 @@ MyNovel/
   chapters/              each chapter is a folder (folder name = chapter title)
     The Departure/
       Morning.txt        scenes are plain .txt files
+  dedication.txt         the dedication page of the PDF (leave empty for none)
+  book.txt               title, author and date for the PDF
   ideas/                 free-form notes, may contain pictures
   worldbuild/
     characters/          a new file starts from a character template (portrait)
     locations/           a new file starts from a location template (banner)
+    houses/              noble houses / factions (banner, colour, sigil, motto)
     lore/                add any other folders you like
-  book.txt               title, author and date for the PDF
+    map/                 the world map and one file per region or city
   images/                pictures dropped into the window are copied here
   build/                 LaTeX output
   MyNovel.pdf            the finished PDF (named after the title in book.txt)
@@ -102,6 +105,8 @@ version, for when Space is not convenient.
 | `Space w` / `:w` | `Ctrl+S` | save |
 | `Space q` / `:q` | `Ctrl+Q` | quit |
 | `Space o` | `Ctrl+O` | open another book |
+| `Space p` | `Ctrl+Shift+B` | plot board |
+| `Space m` | `Ctrl+Shift+M` | map |
 | | `Ctrl+H` / `Ctrl+L` | focus the tree / the text |
 | `S` in the tree | `Ctrl+,` | settings |
 | `U` in the tree | | update |
@@ -142,6 +147,70 @@ The PDF opens in [zathura](https://pwmt.org/projects/zathura/) if it is installe
 | `gg G R` | first / last / refresh |
 | `q`, `Space e` | close the tree |
 | `Esc` | back to the text, the tree stays open |
+
+## The side tree
+
+At the top: the book's title, the author and the words in the whole book. Below it
+the manuscript (chapters, dedication, book), then a line and **worldcraft**:
+ideas and the world of the book. The main folders have small icons.
+
+## Character, location, house and region pages
+
+Files in `characters/`, `locations/`, `houses/` and `map/` are shown as pages, not
+as plain text (the text is still plain and you edit it the same way):
+
+- a character has a round portrait with the name and the basic facts next to it;
+  the `Role:` (Protagonist, Villain, …) is shown as a coloured label;
+- locations, houses and regions have a wide banner with the name written over it,
+  and the facts (`Key: value` lines) in a panel with two columns;
+- a house has a `Color:` (a name like `orange`, or `#b03a2e`) that is drawn as a
+  stripe under the banner;
+- `## Headings` become section titles with a line;
+- at the bottom, **Appears in** / **Scenes set here** lists every scene that
+  mentions the name. Click one to open it.
+
+## Plot board
+
+`Space p` shows every chapter as a column and every scene as a card: its name,
+point of view, status, a one-line summary and its words.
+
+| Key | |
+|-----|-|
+| `h j k l` | move between cards |
+| `Enter` | open the scene |
+| `s` / `S` | next / previous status: idea → draft → revised → done |
+| `p` | point of view character |
+| `e` | one-line summary |
+| `J` / `K` | move the scene down / up (the order of the book changes too) |
+| `Esc`, `q`, `Space p` | close |
+
+The notes are kept at the top of the scene file, as lines that start with `%%`:
+
+```
+%% pov: Vladis
+%% status: draft
+%% summary: Vladis leaves home and sees snow for the first time.
+```
+
+They are shown small and faint in the editor, and they are never counted as words
+or printed in the PDF.
+
+## Map
+
+`Space m` (or `Enter` on the `map` folder in the tree) opens the map page: the
+world map as one big picture, and under it a card for every region or city.
+
+- Drop a picture on the world map to set it; `Enter` on the map opens it in the
+  system picture viewer, for zooming.
+- `a` adds a region; a card opens the region's page (banner, ruler, capital,
+  climate, …). Drop a picture on a selected card to make it the region's banner.
+- `h j k l` move, `Esc`, `q` or `Space m` close.
+
+## Dedication
+
+Write the dedication in `dedication.txt` (in the tree, under the chapters). It is
+printed alone on a page after the title page, centred and in italics. An empty
+file means no dedication page.
 
 ## Pictures
 

@@ -12,6 +12,9 @@
 //! - `settings` theme, fonts, sizes (the settings panel)
 //! - `update`  the update button (new version from GitHub)
 //! - `net`     downloads (through the curl program)
+//! - `meta`    plot notes at the top of a scene (pov, status, summary)
+//! - `plot`    the plot board (Space p)
+//! - `map`     the map page (world map and region cards)
 //! - `app`     ties everything together
 
 // On Windows: no black console window next to the app.
@@ -21,7 +24,10 @@ mod app;
 mod buffer;
 mod compile;
 mod input;
+mod map;
+mod meta;
 mod net;
+mod plot;
 mod project;
 #[cfg(debug_assertions)]
 mod script;

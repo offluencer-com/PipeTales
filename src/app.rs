@@ -1,0 +1,914 @@
+//! The app: connects the window, the keys, the text, the tree, saving,
+//! word counting and compiling. Every frame (only when something happens:
+//! a key, the mouse, a finished compile) `ui` runs once.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant, SystemTime};
+
+use eframe::egui::{self, Align2, Event, FontId, MouseWheelUnit, Pos2, Rect, ViewportCommand, pos2, vec2};
+
+use crate::buffer::{Buffer, Pos};
+use crate::compile::{self, parse_image};
+use crate::input::{InputResult, LineInput};
+use crate::project::{self, Book, FileKind};
+use crate::stats::{self, Config, Daily, count_words};
+use crate::tree::{Tree, TreeEvent};
+use crate::view::{self, Editor, Pictures, Placed, TextLayout, theme};
+use crate::vim::{Action, Key, KeyPress, Mode, Vim};
+
+/// Save this long after the last change.
+const AUTOSAVE_AFTER: Duration = Duration::from_millis(800);
+/// How long `Space l` waits for a following `v` before compiling.
+const LEADER_WAIT: Duration = Duration::from_millis(650);
+
+pub struct App {
+    config: Config,
+    book: Book,
+    buf: Buffer,
+    vim: Vim,
+    file: Option<PathBuf>,
+    kind: FileKind,
+    saved_version: u64,
+    seen_version: u64,
+    last_change: Instant,
+    file_mtime: Option<SystemTime>,
+    /// Cursor positions of files opened in this session.
+    positions: HashMap<PathBuf, Pos>,
+    tree: Tree,
+    scene_words: HashMap<PathBuf, usize>,
+    counted_version: u64,
+    daily: Daily,
+    goal_input: Option<LineInput>,
+    book_input: Option<LineInput>,
+    message: Option<(String, Instant)>,
+    compile_rx: Option<Receiver<Result<PathBuf, String>>>,
+    viewer: Option<Child>,
+    leader_since: Option<Instant>,
+    pictures: Pictures,
+    placed: Vec<Placed>,
+    counter_rect: Rect,
+    tree_rect: Rect,
+    scroll_acc: f32,
+    /// Book title (from book.txt), shown at the top of the tree.
+    title: String,
+    #[cfg(debug_assertions)]
+    script: Option<crate::script::Script>,
+    #[cfg(debug_assertions)]
+    shot_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn mtime(p: &Path) -> Option<SystemTime> {
+    fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// egui key → our key. Letters and other printable keys arrive as text
+/// instead, except together with Ctrl.
+fn translate(key: egui::Key, ctrl: bool) -> Option<KeyPress> {
+    use egui::Key as K;
+    let k = match key {
+        K::Escape => Key::Esc,
+        K::Enter => Key::Enter,
+        K::Backspace => Key::Backspace,
+        K::Delete => Key::Delete,
+        K::Tab => Key::Tab,
+        K::ArrowLeft => Key::Left,
+        K::ArrowRight => Key::Right,
+        K::ArrowUp => Key::Up,
+        K::ArrowDown => Key::Down,
+        K::Home => Key::Home,
+        K::End => Key::End,
+        K::PageUp => Key::PageUp,
+        K::PageDown => Key::PageDown,
+        K::OpenBracket if ctrl => Key::Char('['),
+        other if ctrl => {
+            let name = other.name();
+            let mut chars = name.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if c.is_ascii_alphabetic() => Key::Char(c.to_ascii_lowercase()),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(KeyPress { key: k, ctrl })
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, book_arg: Option<PathBuf>) -> Self {
+        let mut config = Config::load();
+        setup_fonts(&cc.egui_ctx, &config);
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+
+        let wanted = book_arg.or_else(|| config.book.clone()).unwrap_or_else(stats::default_book_dir);
+        let book = Book::open(&wanted)
+            .or_else(|_| Book::open(&stats::default_book_dir()))
+            .unwrap_or(Book { root: wanted.clone() });
+        if config.book.as_deref() != Some(book.root.as_path()) {
+            config.file = None;
+        }
+        config.book = Some(book.root.clone());
+
+        let daily = Daily::pending();
+        let tree = Tree::new(&book);
+        let mut app = App {
+            config,
+            book,
+            buf: Buffer::new(),
+            vim: Vim::new(),
+            file: None,
+            kind: FileKind::Note,
+            saved_version: 0,
+            seen_version: 0,
+            last_change: Instant::now(),
+            file_mtime: None,
+            positions: HashMap::new(),
+            tree,
+            scene_words: HashMap::new(),
+            counted_version: 0,
+            daily,
+            goal_input: None,
+            book_input: None,
+            message: None,
+            compile_rx: None,
+            viewer: None,
+            leader_since: None,
+            pictures: Pictures::default(),
+            placed: Vec::new(),
+            counter_rect: Rect::NOTHING,
+            tree_rect: Rect::NOTHING,
+            scroll_acc: 0.0,
+            title: String::new(),
+            #[cfg(debug_assertions)]
+            script: crate::script::Script::from_env(),
+            #[cfg(debug_assertions)]
+            shot_done: Default::default(),
+        };
+        app.recount_all();
+        app.daily = Daily::load(&app.book.root, app.total_words());
+        app.title = app.book.info().title;
+
+        let last = app.config.file.clone().filter(|f| f.is_file() && f.starts_with(&app.book.root));
+        match last {
+            Some(f) => {
+                let pos = Pos::new(app.config.line, app.config.col);
+                app.positions.insert(f.clone(), pos);
+                app.open_file(&f, &cc.egui_ctx);
+            }
+            None => {
+                app.tree.open = true;
+                app.tree.focused = true;
+            }
+        }
+        app
+    }
+
+    // ------------------------------------------------------------------
+    // Files
+    // ------------------------------------------------------------------
+
+    fn open_file(&mut self, path: &Path, ctx: &egui::Context) {
+        if self.file.as_deref() == Some(path) {
+            return;
+        }
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) => return self.say(format!("ne mogu da otvorim: {e}")),
+        };
+        self.save();
+        if let Some(old) = &self.file {
+            self.positions.insert(old.clone(), self.buf.cursor);
+        }
+        self.buf = Buffer::from_text(&String::from_utf8_lossy(&bytes));
+        self.vim.reset();
+        self.kind = self.book.kind_of(path);
+        let pos = self.positions.get(path).copied().unwrap_or_else(|| {
+            if self.kind == FileKind::Scene {
+                let last = self.buf.line_count() - 1;
+                Pos::new(last, self.buf.line_len(last))
+            } else {
+                let line = (0..self.buf.line_count())
+                    .find(|&i| parse_image(self.buf.line(i)).is_none() && !self.buf.line(i).is_empty())
+                    .unwrap_or(0);
+                Pos::new(line, self.buf.line_len(line))
+            }
+        });
+        self.buf.cursor = self.buf.clamp(pos, false);
+        self.saved_version = self.buf.version;
+        self.seen_version = self.buf.version;
+        self.file_mtime = mtime(path);
+        self.file = Some(path.to_path_buf());
+        self.config.file = self.file.clone();
+        let name = project::display_name(path, false);
+        ctx.send_viewport_cmd(ViewportCommand::Title(format!("{name} — Vwriter")));
+    }
+
+    fn close_file(&mut self) {
+        self.file = None;
+        self.buf = Buffer::new();
+        self.vim.reset();
+        self.config.file = None;
+    }
+
+    /// Writes the open file if it changed.
+    fn save(&mut self) {
+        let Some(f) = &self.file else { return };
+        if self.buf.version == self.saved_version {
+            return;
+        }
+        match stats::write_atomic(f, self.buf.to_text().as_bytes()) {
+            Ok(()) => {
+                self.saved_version = self.buf.version;
+                self.file_mtime = mtime(f);
+                if f.ends_with(project::BOOK_FILE) {
+                    self.title = self.book.info().title;
+                }
+            }
+            Err(e) => {
+                let msg = format!("GREŠKA pri snimanju: {e}");
+                self.say(msg);
+            }
+        }
+    }
+
+    /// After coming back to the window: reload the file if another program
+    /// changed it and there are no unsaved changes here.
+    fn check_external_change(&mut self) {
+        let Some(f) = self.file.clone() else { return };
+        let now = mtime(&f);
+        if now.is_none() || now == self.file_mtime {
+            return;
+        }
+        if self.buf.version != self.saved_version {
+            self.say("pažnja: fajl je promijenjen i u drugom programu".into());
+            return;
+        }
+        if let Ok(text) = fs::read_to_string(&f) {
+            let cur = self.buf.cursor;
+            self.buf = Buffer::from_text(&text);
+            self.buf.cursor = self.buf.clamp(cur, false);
+            self.vim.reset();
+            self.saved_version = self.buf.version;
+            self.seen_version = self.buf.version;
+            self.file_mtime = now;
+            self.recount_all();
+        }
+    }
+
+    fn open_book(&mut self, path: &str, ctx: &egui::Context) {
+        let path = path.trim();
+        let path = if let Some(rest) = path.strip_prefix("~/") {
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(|h| PathBuf::from(h).join(rest))
+                .unwrap_or_else(|| PathBuf::from(path))
+        } else {
+            PathBuf::from(path)
+        };
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        match Book::open(&path) {
+            Ok(book) => {
+                self.save();
+                self.close_file();
+                self.book = book;
+                self.config.book = Some(self.book.root.clone());
+                self.tree = Tree::new(&self.book);
+                self.tree.open = true;
+                self.tree.focused = true;
+                self.pictures.clear();
+                self.positions.clear();
+                self.recount_all();
+                self.daily = Daily::load(&self.book.root, self.total_words());
+                self.config.save();
+                ctx.send_viewport_cmd(ViewportCommand::Title("Vwriter".into()));
+                self.title = self.book.info().title;
+                self.say(format!("knjiga: {}", self.title));
+            }
+            Err(e) => self.say(format!("ne mogu da otvorim knjigu: {e}")),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Words
+    // ------------------------------------------------------------------
+
+    fn recount_all(&mut self) {
+        self.scene_words.clear();
+        for p in self.book.scene_files() {
+            let n = if self.file.as_deref() == Some(p.as_path()) {
+                count_words(&self.buf.to_text())
+            } else {
+                fs::read_to_string(&p).map(|t| count_words(&t)).unwrap_or(0)
+            };
+            self.scene_words.insert(p, n);
+        }
+        self.counted_version = self.buf.version;
+    }
+
+    fn total_words(&self) -> usize {
+        self.scene_words.values().sum()
+    }
+
+    fn words_today(&mut self) -> usize {
+        if self.kind == FileKind::Scene
+            && self.counted_version != self.buf.version
+            && let Some(f) = &self.file
+        {
+            let n: usize = self.buf.lines().map(count_words).sum();
+            self.scene_words.insert(f.clone(), n);
+            self.counted_version = self.buf.version;
+        }
+        let total = self.total_words();
+        self.daily.words_today(total)
+    }
+
+    // ------------------------------------------------------------------
+    // Messages, compiling, PDF
+    // ------------------------------------------------------------------
+
+    fn say(&mut self, text: String) {
+        let secs = if text.contains("greška") || text.contains("GREŠKA") || text.contains("LaTeX") { 10 } else { 4 };
+        self.message = Some((text, Instant::now() + Duration::from_secs(secs)));
+    }
+
+    fn start_compile(&mut self, ctx: &egui::Context) {
+        if self.compile_rx.is_some() {
+            return self.say("već kompajliram…".into());
+        }
+        self.save();
+        let root = self.book.root.clone();
+        let (tx, rx) = channel();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let result = compile::build_pdf(&Book { root });
+            let _ = tx.send(result);
+            ctx2.request_repaint();
+        });
+        self.compile_rx = Some(rx);
+        self.message = Some(("kompajliram…".into(), Instant::now() + Duration::from_secs(3600)));
+    }
+
+    fn poll_compile(&mut self) {
+        let Some(rx) = &self.compile_rx else { return };
+        match rx.try_recv() {
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.compile_rx = None;
+                self.say("kompajliranje prekinuto".into());
+            }
+            Ok(result) => {
+                self.compile_rx = None;
+                match result {
+                    Ok(pdf) => {
+                        self.say("pdf gotov".into());
+                        self.show_pdf(&pdf, false);
+                    }
+                    Err(e) => self.say(e),
+                }
+            }
+        }
+    }
+
+    fn viewer_running(&mut self) -> bool {
+        match self.viewer.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
+
+    /// Opens the PDF unless our viewer already shows it (it reloads by itself).
+    fn show_pdf(&mut self, pdf: &Path, from_view_key: bool) {
+        #[cfg(debug_assertions)]
+        if self.script.is_some() {
+            return; // automatic tests: never open a viewer
+        }
+        if self.viewer_running() {
+            if from_view_key {
+                self.say("PDF je već otvoren".into());
+            }
+            return;
+        }
+        match compile::open_pdf(pdf) {
+            Ok(child) => self.viewer = child,
+            Err(e) => self.say(e),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Pictures dropped on the window
+    // ------------------------------------------------------------------
+
+    fn drop_picture(&mut self, source: &Path) {
+        if self.file.is_none() {
+            return self.say("prvo otvori fajl pa onda prevuci sliku".into());
+        }
+        if !project::is_image_file(source) {
+            return self.say("to nije slika (png, jpg, webp)".into());
+        }
+        let rel = match project::import_image(&self.book, source) {
+            Ok(r) => r,
+            Err(e) => return self.say(format!("ne mogu da kopiram sliku: {e}")),
+        };
+        let cur = self.buf.cursor.line;
+        let target = if parse_image(self.buf.line(cur)).is_some() {
+            Some(cur)
+        } else {
+            (0..self.buf.line_count()).find(|&i| matches!(parse_image(self.buf.line(i)), Some((_, ""))))
+        };
+        self.buf.checkpoint();
+        match target {
+            Some(i) => {
+                let alt = parse_image(self.buf.line(i)).map(|(a, _)| a.to_string()).unwrap_or_default();
+                self.buf.set_line(i, format!("![{alt}]({rel})"));
+                if i == cur && cur + 1 < self.buf.line_count() {
+                    self.buf.cursor = Pos::new(cur + 1, 0);
+                }
+            }
+            None => {
+                self.buf.insert_lines(cur + 1, &format!("![]({rel})"));
+                if cur + 2 >= self.buf.line_count() {
+                    self.buf.insert_lines(cur + 2, "");
+                }
+                self.buf.cursor = Pos::new(cur + 2, 0);
+            }
+        }
+        self.buf.cursor = self.buf.clamp(self.buf.cursor, self.vim.mode == Mode::Insert);
+    }
+
+    // ------------------------------------------------------------------
+    // Keys and actions
+    // ------------------------------------------------------------------
+
+    /// Ctrl shortcuts that work everywhere (also for people without Vim habits).
+    fn ctrl_shortcut(&mut self, key: egui::Key, shift: bool, ctx: &egui::Context) -> bool {
+        use egui::Key as K;
+        let action = match key {
+            K::E => Action::ToggleTree,
+            K::P if shift => Action::ViewPdf,
+            K::P => Action::Compile,
+            K::S => Action::Save,
+            K::G => Action::EditGoal,
+            K::O => Action::OpenBook,
+            K::Q => Action::Quit,
+            K::H => {
+                self.tree.open = true;
+                self.tree.focused = true;
+                return true;
+            }
+            K::L => {
+                self.tree.focused = false;
+                return true;
+            }
+            _ => return false,
+        };
+        self.run_action(action, ctx);
+        true
+    }
+
+    fn on_key(&mut self, k: KeyPress, ctx: &egui::Context, layout: &mut TextLayout) {
+        if let Some(input) = self.goal_input.as_mut() {
+            match input.handle(k) {
+                InputResult::Pending => {}
+                InputResult::Cancel => self.goal_input = None,
+                InputResult::Done(s) => {
+                    self.goal_input = None;
+                    match s.trim().parse::<u32>() {
+                        Ok(g) => self.run_action(Action::SetGoal(g), ctx),
+                        Err(_) if s.trim().is_empty() => self.run_action(Action::SetGoal(0), ctx),
+                        Err(_) => self.say("cilj mora biti broj".into()),
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(input) = self.book_input.as_mut() {
+            match input.handle(k) {
+                InputResult::Pending => {}
+                InputResult::Cancel => self.book_input = None,
+                InputResult::Done(s) => {
+                    self.book_input = None;
+                    self.open_book(&s, ctx);
+                }
+            }
+            return;
+        }
+        if self.tree.open && self.tree.focused {
+            self.save();
+            let events = self.tree.handle_key(&self.book, k);
+            self.tree_events(events, ctx);
+            return;
+        }
+        let mut actions = Vec::new();
+        self.vim.handle_key(&mut self.buf, layout, k, &mut actions);
+        if self.file.is_none() && self.buf.version != 0 || self.file.is_none() && self.vim.mode == Mode::Insert {
+            self.buf = Buffer::new();
+            self.vim.reset();
+            self.say("prvo otvori ili napravi scenu: Space e".into());
+        }
+        for a in actions {
+            self.run_action(a, ctx);
+        }
+    }
+
+    fn run_action(&mut self, action: Action, ctx: &egui::Context) {
+        match action {
+            Action::ToggleTree => {
+                if self.tree.open {
+                    self.tree.open = false;
+                    self.tree.focused = false;
+                } else {
+                    self.save();
+                    self.tree.open = true;
+                    self.tree.focused = true;
+                    match self.file.clone() {
+                        Some(f) => self.tree.reveal(&self.book, &f),
+                        None => self.tree.refresh(&self.book),
+                    }
+                }
+            }
+            Action::Compile => self.start_compile(ctx),
+            Action::ViewPdf => {
+                let pdf = compile::pdf_path(&self.book);
+                self.show_pdf(&pdf, true);
+            }
+            Action::Save => {
+                self.save();
+                self.say("sačuvano".into());
+            }
+            Action::Quit => {
+                self.save();
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            Action::EditGoal => {
+                let g = if self.config.goal > 0 { self.config.goal.to_string() } else { String::new() };
+                self.goal_input = Some(LineInput::new("daily goal:", &g));
+            }
+            Action::OpenBook => {
+                let root = self.book.root.to_string_lossy().to_string();
+                self.book_input = Some(LineInput::new("knjiga:", &root));
+            }
+            Action::Yank(text) => ctx.copy_text(text),
+            Action::Message(m) => self.say(m),
+            Action::SetGoal(g) => {
+                self.config.goal = g;
+                self.config.save();
+                self.say(if g > 0 { format!("dnevni cilj: {g} riječi") } else { "bez dnevnog cilja".into() });
+            }
+        }
+    }
+
+    fn tree_events(&mut self, events: Vec<TreeEvent>, ctx: &egui::Context) {
+        for ev in events {
+            match ev {
+                TreeEvent::Open(p) => {
+                    self.open_file(&p, ctx);
+                    self.tree.focused = false;
+                }
+                TreeEvent::FocusEditor => self.tree.focused = false,
+                TreeEvent::Moved { from, to } => {
+                    if let Some(f) = self.file.clone()
+                        && let Ok(rest) = f.strip_prefix(&from)
+                    {
+                        let new = if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) };
+                        self.file = Some(new.clone());
+                        self.config.file = Some(new.clone());
+                        self.kind = self.book.kind_of(&new);
+                        self.file_mtime = mtime(&new);
+                    }
+                }
+                TreeEvent::Deleted(p) => {
+                    if self.file.as_ref().is_some_and(|f| f.starts_with(&p)) {
+                        self.close_file();
+                    }
+                }
+                TreeEvent::Changed => self.recount_all(),
+                TreeEvent::Message(m) => self.say(m),
+                TreeEvent::Action(a) => self.run_action(a, ctx),
+            }
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        if let Some(i) = self.goal_input.as_mut() {
+            i.paste(text);
+        } else if let Some(i) = self.book_input.as_mut() {
+            i.paste(text);
+        } else if self.tree.open && self.tree.focused {
+            self.tree.paste_text(text);
+        } else if self.file.is_some() {
+            self.vim.paste_text(&mut self.buf, text);
+        }
+    }
+
+    fn editor_has_keys(&self) -> bool {
+        self.goal_input.is_none() && self.book_input.is_none() && !(self.tree.open && self.tree.focused)
+    }
+
+    fn handle_input(&mut self, ctx: &egui::Context, layout: &mut TextLayout, editor_area: Rect) {
+        let (events, dropped) = ctx.input(|i| (i.events.clone(), i.raw.dropped_files.clone()));
+        for e in events {
+            match e {
+                Event::Key { key, pressed: true, modifiers, .. } => {
+                    let ctrl = (modifiers.ctrl || modifiers.mac_cmd) && !modifiers.alt;
+                    if ctrl && self.ctrl_shortcut(key, modifiers.shift, ctx) {
+                        continue;
+                    }
+                    if let Some(k) = translate(key, ctrl) {
+                        self.on_key(k, ctx, layout);
+                    }
+                }
+                Event::Text(s) | Event::Ime(egui::ImeEvent::Commit(s)) => {
+                    for c in s.chars().filter(|c| !c.is_control()) {
+                        self.on_key(KeyPress::ch(c), ctx, layout);
+                    }
+                }
+                Event::Paste(s) => self.paste(&s),
+                Event::Copy | Event::Cut if self.editor_has_keys() => {
+                    if matches!(self.vim.mode, Mode::Visual | Mode::VisualLine) {
+                        let mut actions = Vec::new();
+                        if matches!(e, Event::Cut) {
+                            self.vim.cut_selection(&mut self.buf, &mut actions);
+                        } else {
+                            self.vim.copy_selection(&mut self.buf, &mut actions);
+                        }
+                        for a in actions {
+                            self.run_action(a, ctx);
+                        }
+                    }
+                }
+                Event::MouseWheel { unit, delta, .. } => {
+                    let pointer_in_editor = ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| editor_area.contains(p));
+                    if pointer_in_editor && self.file.is_some() {
+                        let lh = layout.line_height();
+                        let dy = match unit {
+                            MouseWheelUnit::Point => delta.y,
+                            MouseWheelUnit::Line => delta.y * lh,
+                            MouseWheelUnit::Page => delta.y * layout.view_height,
+                        };
+                        self.scroll_acc += dy;
+                        let rows = (self.scroll_acc / lh).trunc();
+                        if rows != 0.0 {
+                            self.scroll_acc -= rows * lh;
+                            self.vim.scroll(&mut self.buf, layout, rows.abs() as usize, rows < 0.0);
+                        }
+                    }
+                }
+                Event::WindowFocused(false) => self.save(),
+                Event::WindowFocused(true) => self.check_external_change(),
+                _ => {}
+            }
+        }
+
+        // Mouse clicks
+        let (clicked, pos) = ctx.input(|i| (i.pointer.primary_clicked(), i.pointer.interact_pos()));
+        if clicked && let Some(pos) = pos {
+            self.click(pos, ctx);
+        }
+
+        for f in dropped {
+            self.drop_picture(f.path());
+        }
+    }
+
+    fn click(&mut self, pos: Pos2, ctx: &egui::Context) {
+        if self.counter_rect.contains(pos) {
+            return self.run_action(Action::EditGoal, ctx);
+        }
+        if self.tree.open && self.tree_rect.contains(pos) {
+            self.tree.focused = true;
+            self.save();
+            let events = self.tree.click(&self.book, pos);
+            return self.tree_events(events, ctx);
+        }
+        self.tree.focused = false;
+        if self.file.is_some()
+            && let Some(p) = view::hit_test(&self.placed, pos)
+        {
+            self.vim.click(&mut self.buf, p);
+        }
+    }
+
+    /// Timers: autosave, `Space l` wait, message expiry.
+    fn timers(&mut self, ctx: &egui::Context) {
+        if self.buf.version != self.seen_version {
+            self.seen_version = self.buf.version;
+            self.last_change = Instant::now();
+        }
+        if self.buf.version != self.saved_version {
+            let since = self.last_change.elapsed();
+            if since >= AUTOSAVE_AFTER {
+                self.save();
+            } else {
+                ctx.request_repaint_after(AUTOSAVE_AFTER - since);
+            }
+        }
+
+        let waiting = self.vim.waiting_after_leader_l() || self.tree.waiting_after_leader_l();
+        if waiting {
+            let since = *self.leader_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= LEADER_WAIT {
+                self.leader_since = None;
+                let mut actions = Vec::new();
+                self.vim.leader_timeout(&mut actions);
+                if let Some(ev) = self.tree.leader_timeout() {
+                    self.tree_events(vec![ev], ctx);
+                }
+                for a in actions {
+                    self.run_action(a, ctx);
+                }
+            } else {
+                ctx.request_repaint_after(LEADER_WAIT - since.elapsed());
+            }
+        } else {
+            self.leader_since = None;
+        }
+
+        if let Some((_, until)) = &self.message {
+            let now = Instant::now();
+            if now >= *until {
+                self.message = None;
+            } else {
+                ctx.request_repaint_after(*until - now);
+            }
+        }
+    }
+
+    /// Debug builds only: replay test keys and take a screenshot (see script.rs).
+    #[cfg(debug_assertions)]
+    fn run_script(&mut self, ctx: &egui::Context, layout: &mut TextLayout) {
+        use std::sync::atomic::Ordering;
+        let Some(script) = self.script.as_mut() else { return };
+        script.frames += 1;
+        if script.frames < 3 {
+            ctx.request_repaint();
+            return;
+        }
+        let mut keys = Vec::new();
+        while let Some(k) = script.next() {
+            keys.push(k);
+        }
+        let waiting = script.resume.is_some() || !script.steps.is_empty();
+        for k in keys {
+            let shortcut = k.ctrl
+                && match k.key {
+                    Key::Char(c) => egui::Key::from_name(&c.to_ascii_uppercase().to_string())
+                        .is_some_and(|key| self.ctrl_shortcut(key, false, ctx)),
+                    _ => false,
+                };
+            if !shortcut {
+                self.on_key(k, ctx, layout);
+            }
+        }
+        let Some(script) = self.script.as_mut() else { return };
+        if waiting {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        if self.shot_done.load(Ordering::SeqCst) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        if let Some(path) = script.shot.clone()
+            && !script.shot_requested
+            && self.compile_rx.is_none()
+        {
+            script.shot_requested = true;
+            let done = self.shot_done.clone();
+            let ctx2 = ctx.clone();
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+                let [w, h] = img.resolution();
+                let bytes: Vec<u8> = img.pixels().iter().flat_map(|p| p.to_array()).collect();
+                if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
+                    let _ = buf.save(&path);
+                }
+                done.store(true, Ordering::SeqCst);
+                ctx2.request_repaint();
+            })));
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    // ------------------------------------------------------------------
+    // Drawing
+    // ------------------------------------------------------------------
+
+    fn draw(&mut self, ui: &mut egui::Ui, full: Rect, area: Rect, layout: &TextLayout) {
+        let painter = ui.painter().clone();
+        painter.rect_filled(full, 0.0, theme::BG);
+
+        if self.file.is_some() {
+            let selection = self.vim.selection(&self.buf);
+            let mut editor = Editor { layout, painter: &painter, pictures: &mut self.pictures, book_root: &self.book.root };
+            self.placed = editor.draw(&self.buf, self.vim.mode, selection, area);
+        } else {
+            self.placed.clear();
+            painter.text(area.center(), Align2::CENTER_CENTER, "space e", FontId::proportional(16.0), theme::FAINT);
+        }
+
+        if self.tree.open {
+            let open = self.file.clone();
+            self.tree.draw(&painter, self.tree_rect, &self.title, open.as_deref());
+        }
+
+        // Bottom right: words written today (green when the goal is reached)
+        let corner = area.right_bottom() - vec2(18.0, 16.0);
+        if let Some(input) = &self.goal_input {
+            self.counter_rect = input.draw(&painter, pos2(corner.x - 200.0, corner.y - 7.0), 14.0);
+        } else {
+            let words = self.words_today();
+            let done = self.config.goal > 0 && words as u64 >= self.config.goal as u64;
+            let color = if done { theme::GREEN } else { theme::FAINT };
+            let galley = painter.layout_no_wrap(format!("words: {words}"), FontId::proportional(14.0), color);
+            let r = Align2::RIGHT_BOTTOM.anchor_size(corner, galley.size());
+            painter.rect_filled(r.expand2(vec2(10.0, 4.0)), 4.0, theme::BG);
+            painter.galley(r.min, galley, color);
+            self.counter_rect = r.expand(6.0);
+        }
+
+        // Bottom left: command line, book prompt or a short message
+        let left = pos2(area.left() + 18.0, area.bottom() - 23.0);
+        if let Some(cmd) = self.vim.cmdline_display().filter(|_| self.editor_has_keys()) {
+            let mut input = LineInput::new("", &cmd);
+            input.label.clear();
+            input.draw(&painter, left, 15.0);
+        } else if let Some(input) = &self.book_input {
+            input.draw(&painter, left, 14.0);
+        } else if let Some((msg, _)) = &self.message {
+            let galley = painter.layout_no_wrap(msg.clone(), FontId::proportional(14.0), theme::FAINT);
+            let r = Align2::LEFT_CENTER.anchor_size(left, galley.size());
+            painter.rect_filled(r.expand2(vec2(10.0, 4.0)), 4.0, theme::BG);
+            painter.galley(r.min, galley, theme::FAINT);
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.pictures.receive(&ctx);
+        self.poll_compile();
+
+        let full = ui.max_rect();
+        let tree_w = if self.tree.open { (full.width() * 0.28).clamp(220.0, 320.0) } else { 0.0 };
+        self.tree_rect = Rect::from_min_size(full.min, vec2(tree_w, full.height()));
+        let area = Rect::from_min_max(pos2(full.left() + tree_w, full.top()), full.max);
+        let mut layout = TextLayout {
+            ctx: ctx.clone(),
+            width: self.config.width.min(area.width() - 80.0).max(120.0),
+            font_size: self.config.font_size,
+            indent: self.kind == FileKind::Scene,
+            fields: matches!(self.kind, FileKind::Character | FileKind::Location),
+            view_height: area.height(),
+        };
+
+        self.handle_input(&ctx, &mut layout, area);
+        #[cfg(debug_assertions)]
+        self.run_script(&ctx, &mut layout);
+        // the tree may have opened or closed: recompute the text area
+        let tree_w = if self.tree.open { (full.width() * 0.28).clamp(220.0, 320.0) } else { 0.0 };
+        self.tree_rect = Rect::from_min_size(full.min, vec2(tree_w, full.height()));
+        let area = Rect::from_min_max(pos2(full.left() + tree_w, full.top()), full.max);
+        layout.width = self.config.width.min(area.width() - 80.0).max(120.0);
+        layout.indent = self.kind == FileKind::Scene;
+        layout.fields = matches!(self.kind, FileKind::Character | FileKind::Location);
+
+        self.timers(&ctx);
+        self.draw(ui, full, area, &layout);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        let c = theme::BG;
+        [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save();
+        self.config.book = Some(self.book.root.clone());
+        self.config.file = self.file.clone();
+        self.config.line = self.buf.cursor.line;
+        self.config.col = self.buf.cursor.col;
+        self.config.save();
+    }
+}
+
+fn setup_fonts(ctx: &egui::Context, config: &Config) {
+    use egui::{FontData, FontDefinitions, FontFamily};
+    use std::sync::Arc;
+    let mut fonts = FontDefinitions::empty();
+    fonts.font_data.insert(
+        "garamond".into(),
+        Arc::new(FontData::from_static(include_bytes!("../assets/fonts/EBGaramond-Regular.otf"))),
+    );
+    let mut family = vec!["garamond".to_string()];
+    if let Some(bytes) = config.font.as_ref().and_then(|p| fs::read(p).ok()) {
+        fonts.font_data.insert("custom".into(), Arc::new(FontData::from_owned(bytes)));
+        family.insert(0, "custom".into());
+    }
+    fonts.families.insert(FontFamily::Proportional, family.clone());
+    fonts.families.insert(FontFamily::Monospace, family);
+    ctx.set_fonts(fonts);
+}

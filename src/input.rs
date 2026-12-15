@@ -96,6 +96,17 @@ impl LineInput {
         painter.rect_filled(Rect::from_center_size(pos2(x + 1.0, pos.y), vec2(2.0, size * 1.1)), 0.0, theme::t().accent);
         label.union(rect)
     }
+
+    /// Draws inside `rect` (left-center), moved left when the text is too
+    /// long, so the cursor always shows.
+    pub fn draw_in(&self, painter: &Painter, rect: Rect, size: f32) {
+        let font = FontId::proportional(size);
+        let width = |s: String| painter.ctx().fonts_mut(|f| f.layout_no_wrap(s, font.clone(), theme::t().text).size().x);
+        let before: String = self.text.chars().take(self.cursor).collect();
+        let caret = width(self.label.clone()) + size * 0.4 + width(before) + 4.0;
+        let shift = (caret - rect.width()).max(0.0);
+        self.draw(&painter.with_clip_rect(rect), pos2(rect.left() - shift, rect.center().y), size);
+    }
 }
 
 #[cfg(test)]

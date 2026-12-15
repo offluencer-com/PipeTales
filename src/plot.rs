@@ -174,6 +174,7 @@ impl Board {
                 " e" => vec![BoardEvent::Action(Action::ToggleTree)],
                 " m" => vec![BoardEvent::Action(Action::Map)],
                 " l" => vec![BoardEvent::Action(Action::Compile)],
+                " b" => vec![BoardEvent::Action(Action::Backup)],
                 "gg" => {
                     self.row = 0;
                     Vec::new()

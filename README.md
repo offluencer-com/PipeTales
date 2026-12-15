@@ -37,7 +37,8 @@ Under the side tree there are two buttons:
 - **update**: checks GitHub for a newer Vwriter. If there is one, the button turns
   into *install vX.Y.Z*; click it again and Vwriter downloads the new version,
   replaces itself and restarts. Nothing is checked unless you click it.
-- **settings**: theme, font, font size, line spacing and text width (see below).
+- **settings**: theme, font, font size, line spacing, text width, this computer's
+  name and the backup folder (see below).
 
 ## A book on disk
 
@@ -61,7 +62,8 @@ MyNovel/
   images/                pictures dropped into the window are copied here
   build/                 LaTeX output
   MyNovel.pdf            the finished PDF (named after the title in book.txt)
-  .vwriter/              trash (deleted files), daily word log, LaTeX template
+  .vwriter/              trash (deleted files), history (older versions), daily word
+                         logs, LaTeX template, format.txt (the version of this layout)
 ```
 
 The order of chapters and scenes is the order in the side tree (move items with
@@ -91,6 +93,34 @@ The bottom-right corner shows `words: N`, the number of words written in scenes
 today. Click it (or press `Space g`) to set a daily goal; the number turns green when
 you reach it.
 
+## History and backup
+
+Your text is protected in two ways, without you doing anything.
+
+**History.** Vwriter keeps earlier versions of every file: when you stop writing
+for 2 minutes, when you open another file and when you close Vwriter. `Space h`
+shows the history of the open file: every version with its time and word count on
+the left, its text on the right. `j`/`k` choose a version, `Enter` (or the
+**restore this version** button) puts it back, `Esc` goes back to writing. Restoring
+never loses anything: the text you had stays in the history, and `u` undoes the
+restore.
+
+The same text is stored only once, so the history stays small (a whole novel with
+thousands of versions takes a few MB). Old versions are thinned out: every version
+of the last 2 days, then one per day for 30 days, then one per week, kept forever.
+The history lives in the book (`.vwriter/history`), so it travels with the book.
+
+**Backup.** Choose a backup folder once (in Settings, or press `Space b` and type
+it): a USB disk, or the folder of Proton Drive, Dropbox or Google Drive, so the
+backup also goes to the cloud. Vwriter then copies the book there every time you
+close it, and whenever you press `Space b` or click the small sign left of the word
+counter. Only changed files are copied. Nothing in the backup is ever deleted: a
+file you removed from the book moves to `.vwriter/removed` inside the backup.
+
+The sign left of the word counter shows the backup: ✓ done, ○ no backup folder yet,
+a dot while it runs, ! when the last backup failed. Point at it to see when the last
+backup was made.
+
 ## Keys
 
 The leader key is `Space`, as in Neovim. Every leader shortcut also has a Ctrl
@@ -107,6 +137,8 @@ version, for when Space is not convenient.
 | `Space o` | `Ctrl+O` | open another book |
 | `Space p` | `Ctrl+Shift+B` | plot board |
 | `Space m` | `Ctrl+Shift+M` | map |
+| `Space h` | `Ctrl+Shift+H` | history of the open file (older versions) |
+| `Space b` | `Ctrl+Shift+S` | back up the book now |
 | | `Ctrl+H` / `Ctrl+L` | focus the tree / the text |
 | `S` in the tree | `Ctrl+,` | settings |
 | `U` in the tree | | update |
@@ -248,6 +280,10 @@ Click **settings** under the tree (or press `S` in the tree, or `Ctrl+,`). Move 
   IBM Plex Mono. Only the chosen font is loaded, so they cost no speed or memory.
 - **Font size** (default 21), **line spacing** (default 1.55), **text width**
   (default 680).
+- **Device name:** this computer's name (the host name at first). It shows in the
+  history when you write the same book on more than one computer. `Enter` to type.
+- **Backup folder:** where the book is backed up (see *History and backup*). `Enter`
+  to type the folder, `r` turns the backup off.
 
 Everything is stored in `~/.config/vwriter/config.txt` (Windows:
 `%APPDATA%\vwriter\config.txt`), which also holds the daily `goal` and `font`: a path

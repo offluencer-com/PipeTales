@@ -199,6 +199,14 @@ impl Buffer {
         Rc::make_mut(&mut self.lines[i])
     }
 
+    /// Replaces the whole text (for example with an older version). Make a
+    /// checkpoint first, so `u` brings the text back.
+    pub fn set_text(&mut self, text: &str) {
+        self.version += 1;
+        self.lines = split_lines(text);
+        self.cursor = self.clamp(self.cursor, false);
+    }
+
     pub fn set_line(&mut self, i: usize, text: String) {
         self.version += 1;
         self.lines[i] = Rc::new(text);

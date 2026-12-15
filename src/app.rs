@@ -7,11 +7,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Align2, Event, FontId, MouseWheelUnit, Pos2, Rect, ViewportCommand, pos2, vec2};
 
+use crate::backup;
 use crate::buffer::{Buffer, Pos};
+use crate::history::{self, History, Version};
+use crate::history_page::{HistoryEvent, HistoryView};
 use crate::compile::{self, parse_image};
 use crate::input::{InputResult, LineInput};
 use crate::map::{MapEvent, MapView};
@@ -30,12 +34,21 @@ const AUTOSAVE_AFTER: Duration = Duration::from_millis(800);
 const LEADER_WAIT: Duration = Duration::from_millis(650);
 /// Height of the two buttons (update, settings) under the tree.
 const FOOTER_H: f32 = 44.0;
+/// A new version of the open file is kept after this long without typing.
+const VERSION_AFTER: Duration = Duration::from_secs(120);
 
 /// What the big area right of the tree shows.
 enum Page {
     Text,
     Plot(Board),
     Map(MapView),
+    History(HistoryView),
+}
+
+/// A backup running in the background.
+struct BackupJob {
+    rx: Receiver<Result<backup::Report, String>>,
+    thread: JoinHandle<()>,
 }
 
 /// News from the background PDF build.
@@ -87,6 +100,17 @@ pub struct App {
     appears: Vec<(String, PathBuf)>,
     /// Where those scenes were drawn, for clicks.
     links: Vec<(Rect, PathBuf)>,
+    /// Earlier versions of the book's files.
+    history: History,
+    /// The open file changed since its last version.
+    history_dirty: bool,
+    /// The device name the history and daily logs use right now.
+    device: String,
+    backup_job: Option<BackupJob>,
+    /// The last backup failed with this message.
+    backup_error: Option<String>,
+    /// The backup icon next to the word counter.
+    backup_rect: Rect,
     #[cfg(debug_assertions)]
     script: Option<crate::script::Script>,
     #[cfg(debug_assertions)]
@@ -146,6 +170,9 @@ impl App {
 
         let daily = Daily::pending();
         let tree = Tree::new(&book);
+        let mut history = History::new(&book.root, &config.device);
+        let _ = history.prune(history::now());
+        let device = config.device.clone();
         let mut app = App {
             config,
             book,
@@ -183,14 +210,21 @@ impl App {
             page: Page::Text,
             appears: Vec::new(),
             links: Vec::new(),
+            history,
+            history_dirty: false,
+            device,
+            backup_job: None,
+            backup_error: None,
+            backup_rect: Rect::NOTHING,
             #[cfg(debug_assertions)]
             script: crate::script::Script::from_env(),
             #[cfg(debug_assertions)]
             shot_done: Default::default(),
         };
         app.recount_all();
-        app.daily = Daily::load(&app.book.root, app.total_words());
+        app.daily = Daily::load(&app.book.root, &app.config.device, app.total_words());
         app.read_book_info();
+        app.warn_if_newer_book();
 
         let last = app.config.file.clone().filter(|f| f.is_file() && f.starts_with(&app.book.root));
         match last {
@@ -220,6 +254,8 @@ impl App {
             Err(e) => return self.say(format!("cannot open: {e}")),
         };
         self.save();
+        self.keep_version();
+        self.words_today(); // the last words of the old scene count too
         if let Some(old) = &self.file {
             self.positions.insert(old.clone(), self.buf.cursor);
         }
@@ -243,6 +279,10 @@ impl App {
         self.file_mtime = mtime(path);
         self.file = Some(path.to_path_buf());
         self.config.file = self.file.clone();
+        // the text as it is now is the first version (for files written
+        // before there was a history, or changed by another program)
+        self.history_dirty = true;
+        self.keep_version();
         self.appears = if matches!(self.kind, FileKind::Character | FileKind::Location | FileKind::Region) {
             self.find_mentions(path)
         } else {
@@ -250,6 +290,26 @@ impl App {
         };
         let name = project::display_name(path, false);
         ctx.send_viewport_cmd(ViewportCommand::Title(format!("{name} — Vwriter")));
+    }
+
+    /// Keeps the open file's text as a new version, if it changed since
+    /// the last one.
+    fn keep_version(&mut self) {
+        let Some(f) = &self.file else { return };
+        if !self.history_dirty && self.buf.version == self.seen_version {
+            return;
+        }
+        let Some(rel) = history::rel_path(&self.book.root, f) else { return };
+        match self.history.record(&rel, &self.buf.to_text(), history::now()) {
+            Ok(_) => self.history_dirty = false,
+            Err(e) => self.say(format!("ERROR while keeping a version: {e}")),
+        }
+    }
+
+    fn warn_if_newer_book(&mut self) {
+        if self.book.needs_newer_app() {
+            self.say("this book was made by a newer Vwriter: please update before writing (ERROR)".into());
+        }
     }
 
     fn read_book_info(&mut self) {
@@ -286,6 +346,7 @@ impl App {
     fn reload_open_file(&mut self) {
         let Some(f) = self.file.clone() else { return };
         if let Ok(text) = fs::read_to_string(&f) {
+            self.keep_version();
             let cur = self.buf.cursor;
             self.buf = Buffer::from_text(&text);
             self.buf.cursor = self.buf.clamp(cur, false);
@@ -293,6 +354,7 @@ impl App {
             self.saved_version = self.buf.version;
             self.seen_version = self.buf.version;
             self.file_mtime = mtime(&f);
+            self.history_dirty = true;
         }
     }
 
@@ -383,6 +445,7 @@ impl App {
             return;
         }
         if let Ok(text) = fs::read_to_string(&f) {
+            self.keep_version();
             let cur = self.buf.cursor;
             self.buf = Buffer::from_text(&text);
             self.buf.cursor = self.buf.clamp(cur, false);
@@ -390,27 +453,26 @@ impl App {
             self.saved_version = self.buf.version;
             self.seen_version = self.buf.version;
             self.file_mtime = now;
+            self.history_dirty = true;
             self.recount_all();
         }
     }
 
     fn open_book(&mut self, path: &str, ctx: &egui::Context) {
-        let path = path.trim();
-        let path = if let Some(rest) = path.strip_prefix("~/") {
-            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .map(|h| PathBuf::from(h).join(rest))
-                .unwrap_or_else(|| PathBuf::from(path))
-        } else {
-            PathBuf::from(path)
-        };
+        let path = stats::expand_home(path);
         if path.as_os_str().is_empty() {
             return;
         }
         match Book::open(&path) {
             Ok(book) => {
                 self.save();
+                self.keep_version();
                 self.close_file();
+                self.page = Page::Text;
                 self.book = book;
+                self.history = History::new(&self.book.root, &self.config.device);
+                let _ = self.history.prune(history::now());
+                self.backup_error = None;
                 self.config.book = Some(self.book.root.clone());
                 self.tree = Tree::new(&self.book);
                 self.tree.open = true;
@@ -418,11 +480,12 @@ impl App {
                 self.pictures.clear();
                 self.positions.clear();
                 self.recount_all();
-                self.daily = Daily::load(&self.book.root, self.total_words());
+                self.daily = Daily::load(&self.book.root, &self.config.device, self.total_words());
                 self.config.save();
                 ctx.send_viewport_cmd(ViewportCommand::Title("Vwriter".into()));
                 self.read_book_info();
                 self.say(format!("book: {}", self.title));
+                self.warn_if_newer_book();
             }
             Err(e) => self.say(format!("cannot open the book: {e}")),
         }
@@ -592,12 +655,14 @@ impl App {
             K::E => Action::ToggleTree,
             K::P if shift => Action::ViewPdf,
             K::P => Action::Compile,
+            K::S if shift => Action::Backup,
             K::S => Action::Save,
             K::G => Action::EditGoal,
             K::O => Action::OpenBook,
             K::B if shift => Action::PlotBoard,
             K::M if shift => Action::Map,
             K::Q => Action::Quit,
+            K::H if shift => Action::History,
             K::H => {
                 self.tree.open = true;
                 self.tree.focused = true;
@@ -673,6 +738,10 @@ impl App {
                 let events = map.handle_key(&self.book, k);
                 return self.map_events(events, ctx);
             }
+            Page::History(view) => {
+                let events = view.handle_key(k);
+                return self.history_events(events, ctx);
+            }
             Page::Text => {}
         }
         let mut actions = Vec::new();
@@ -700,6 +769,7 @@ impl App {
         match change {
             Change::Nothing => {}
             Change::Close => self.settings = None,
+            Change::Message(m) => self.say(m),
             Change::Saved { fonts, theme } => {
                 if fonts {
                     settings::apply_fonts(ctx, &self.config);
@@ -707,7 +777,149 @@ impl App {
                 if theme {
                     settings::apply_theme(ctx, &self.config);
                 }
+                if self.config.device != self.device {
+                    self.device_renamed();
+                }
             }
+        }
+    }
+
+    /// The device got a new name: this book's history and daily log follow it.
+    fn device_renamed(&mut self) {
+        self.keep_version();
+        let (old, new) = (history::safe_name(&self.device), history::safe_name(&self.config.device));
+        let meta = self.book.root.join(project::META);
+        for (dir, ext) in [(meta.join(history::HISTORY), "log"), (meta.join("daily"), "txt")] {
+            let (from, to) = (dir.join(format!("{old}.{ext}")), dir.join(format!("{new}.{ext}")));
+            if from.exists() && !to.exists() {
+                let _ = fs::rename(from, to);
+            }
+        }
+        self.device = self.config.device.clone();
+        self.history = History::new(&self.book.root, &self.device);
+        self.daily = Daily::load(&self.book.root, &self.device, self.total_words());
+    }
+
+    // ------------------------------------------------------------------
+    // History and backup
+    // ------------------------------------------------------------------
+
+    fn open_history(&mut self) {
+        if let Page::History(_) = self.page {
+            self.page = Page::Text;
+            return;
+        }
+        let Some(f) = self.file.clone() else {
+            return self.say("open a file first: its history is shown".into());
+        };
+        self.save();
+        self.keep_version();
+        self.page = Page::History(HistoryView::new(&self.history, &self.book.root, &f));
+        self.tree.focused = false;
+    }
+
+    fn history_events(&mut self, events: Vec<HistoryEvent>, ctx: &egui::Context) {
+        for ev in events {
+            match ev {
+                HistoryEvent::Close => self.page = Page::Text,
+                HistoryEvent::Message(m) => self.say(m),
+                HistoryEvent::Action(a) => self.run_action(a, ctx),
+                HistoryEvent::Restore(v) => self.restore(&v),
+            }
+        }
+    }
+
+    /// Puts an older version back. The text you had stays a version too,
+    /// and `u` undoes the restore.
+    fn restore(&mut self, v: &Version) {
+        let same_file = matches!(&self.page, Page::History(h) if Some(&h.path) == self.file.as_ref());
+        if !same_file {
+            return;
+        }
+        let text = match self.history.read(v) {
+            Ok(t) => t,
+            Err(e) => return self.say(format!("cannot read that version: {e}")),
+        };
+        self.save();
+        self.keep_version();
+        self.buf.checkpoint();
+        self.buf.set_text(&text);
+        self.save();
+        self.history_dirty = true;
+        self.keep_version();
+        self.page = Page::Text;
+        self.recount_all();
+        self.say(format!("restored the version from {} (u undoes it)", history::when(v.time, history::now())));
+    }
+
+    fn start_backup(&mut self, ctx: &egui::Context) {
+        let Some(folder) = self.config.backup.clone() else {
+            // no folder yet: ask for one
+            self.settings = Some(Settings::edit_backup(&self.config));
+            self.tree.open = true;
+            self.tree.focused = true;
+            return self.say("choose a backup folder first (for example in Proton Drive or on a USB disk)".into());
+        };
+        if self.backup_job.is_some() {
+            return self.say("the backup is already running…".into());
+        }
+        self.save();
+        self.keep_version();
+        let root = self.book.root.clone();
+        let (tx, rx) = channel();
+        let ctx2 = ctx.clone();
+        let thread = std::thread::spawn(move || {
+            let _ = tx.send(backup::run(&root, &folder));
+            ctx2.request_repaint();
+        });
+        self.backup_job = Some(BackupJob { rx, thread });
+    }
+
+    fn poll_backup(&mut self) {
+        let Some(job) = &self.backup_job else { return };
+        let result = match job.rx.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("the backup stopped".into()),
+            Ok(r) => r,
+        };
+        self.backup_job = None;
+        let msg = self.backup_finished(result);
+        self.say(msg);
+    }
+
+    /// Notes the result of a backup; returns a message for the screen.
+    fn backup_finished(&mut self, result: Result<backup::Report, String>) -> String {
+        match result {
+            Ok(r) => {
+                self.backup_error = None;
+                self.config.last_backup = Some((history::now(), self.book.root.clone()));
+                self.config.save();
+                match r.copied {
+                    0 => "backup: already up to date".into(),
+                    1 => "backup done: 1 file copied".into(),
+                    n => format!("backup done: {n} files copied"),
+                }
+            }
+            Err(e) => {
+                self.backup_error = Some(e.clone());
+                e
+            }
+        }
+    }
+
+    /// When the app closes: wait for a running backup, then back up once
+    /// more, so the copy has the last words too.
+    fn backup_on_exit(&mut self) {
+        if let Some(job) = self.backup_job.take() {
+            let _ = job.thread.join();
+        }
+        if let Some(folder) = self.config.backup.clone() {
+            #[cfg(debug_assertions)]
+            if self.script.is_some() && std::env::var_os("VWRITER_TEST_BACKUP").is_none() {
+                return; // automatic window tests: no backup unless asked
+            }
+            let result = backup::run(&self.book.root, &folder);
+            self.backup_finished(result);
         }
     }
 
@@ -786,6 +998,8 @@ impl App {
                 Page::Map(_) => self.page = Page::Text,
                 _ => self.open_page(false),
             },
+            Action::History => self.open_history(),
+            Action::Backup => self.start_backup(ctx),
             Action::Yank(text) => ctx.copy_text(text),
             Action::Message(m) => self.say(m),
             Action::SetGoal(g) => {
@@ -807,6 +1021,11 @@ impl App {
                 }
                 TreeEvent::FocusEditor => self.tree.focused = false,
                 TreeEvent::Moved { from, to } => {
+                    if let (Some(a), Some(b)) = (history::rel_path(&self.book.root, &from), history::rel_path(&self.book.root, &to))
+                        && let Err(e) = self.history.rename(&a, &b)
+                    {
+                        self.say(format!("ERROR while moving the history: {e}"));
+                    }
                     if let Some(f) = self.file.clone()
                         && let Ok(rest) = f.strip_prefix(&from)
                     {
@@ -834,6 +1053,8 @@ impl App {
             i.paste(text);
         } else if let Some(i) = self.book_input.as_mut() {
             i.paste(text);
+        } else if self.tree.open && self.tree.focused && let Some(panel) = self.settings.as_mut() {
+            panel.paste(text);
         } else if self.tree.open && self.tree.focused {
             self.tree.paste_text(text);
         } else if let Page::Plot(b) = &mut self.page {
@@ -906,6 +1127,9 @@ impl App {
                         b.scroll_by(if modifiers.shift { vec2(px.y, px.x) } else { px });
                     } else if pointer_in_editor && let Page::Map(m) = &mut self.page {
                         m.scroll_by(px.y);
+                    } else if pointer_in_editor && let Page::History(h) = &mut self.page {
+                        let pos = ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
+                        h.wheel(pos, -px.y, editor_area);
                     } else if pointer_in_editor && self.file.is_some() {
                         let lh = layout.line_height();
                         let dy = match unit {
@@ -987,6 +1211,9 @@ impl App {
         if self.counter_rect.contains(pos) {
             return self.run_action(Action::EditGoal, ctx);
         }
+        if self.backup_rect.contains(pos) {
+            return self.start_backup(ctx);
+        }
         if self.tree.open && self.update_rect.contains(pos) {
             return self.updater.press(ctx);
         }
@@ -1014,6 +1241,10 @@ impl App {
                 let events = m.click(&self.book, pos, double);
                 return self.map_events(events, ctx);
             }
+            Page::History(h) => {
+                let events = h.click(pos, double);
+                return self.history_events(events, ctx);
+            }
             Page::Text => {}
         }
         if let Some((_, path)) = self.links.iter().find(|(r, _)| r.contains(pos)).cloned() {
@@ -1031,6 +1262,17 @@ impl App {
         if self.buf.version != self.seen_version {
             self.seen_version = self.buf.version;
             self.last_change = Instant::now();
+            self.history_dirty = true;
+        }
+        // a pause in writing: keep a version
+        if self.history_dirty && self.file.is_some() {
+            let since = self.last_change.elapsed();
+            if since >= VERSION_AFTER {
+                self.save();
+                self.keep_version();
+            } else {
+                ctx.request_repaint_after(VERSION_AFTER - since);
+            }
         }
         if self.buf.version != self.saved_version {
             let since = self.last_change.elapsed();
@@ -1142,6 +1384,10 @@ impl App {
             self.placed.clear();
             self.links.clear();
             m.draw(&painter, &mut self.pictures, &layout.ctx, &self.book.root, area);
+        } else if let Page::History(h) = &mut self.page {
+            self.placed.clear();
+            self.links.clear();
+            h.draw(&painter, &self.history, area, self.config.font_size, self.config.width);
         } else if self.file.is_some() {
             let selection = self.vim.selection(&self.buf);
             let mut editor = Editor {
@@ -1189,6 +1435,7 @@ impl App {
             painter.rect_filled(r.expand2(vec2(10.0, 4.0)), 4.0, theme::t().bg);
             painter.galley(r.min, galley, color);
             self.counter_rect = r.expand(6.0);
+            self.draw_backup_icon(&painter, pos2(r.left() - 22.0, r.center().y));
         }
 
         // Bottom left: command line, book prompt or a short message
@@ -1199,6 +1446,10 @@ impl App {
             input.draw(&painter, left, 15.0);
         } else if let Some(input) = &self.book_input {
             input.draw(&painter, left, 14.0);
+        } else if let Some(input) = self.settings.as_ref().and_then(|s| s.prompt()) {
+            let r = Rect::from_min_max(pos2(left.x, left.y - 14.0), pos2(self.backup_rect.left() - 14.0, left.y + 14.0));
+            painter.rect_filled(r, 0.0, theme::t().bg);
+            input.draw_in(&painter, r, 14.0);
         } else if let Some((msg, _)) = &self.message {
             let galley = painter.layout_no_wrap(msg.clone(), FontId::proportional(14.0), theme::t().faint);
             let r = Align2::LEFT_CENTER.anchor_size(left, galley.size());
@@ -1236,6 +1487,43 @@ impl App {
         self.settings_rect = b2;
     }
 
+    /// The backup state, a small sign left of the word counter:
+    /// ○ no backup folder · ◌ running · ✓ backed up · ! the last backup failed.
+    /// Pointing at it says more; a click backs up now.
+    fn draw_backup_icon(&mut self, painter: &egui::Painter, c: Pos2) {
+        let t = theme::t();
+        let r = Rect::from_center_size(c, vec2(18.0, 18.0));
+        self.backup_rect = r.expand(3.0);
+        let hot = painter.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| self.backup_rect.contains(p));
+        let color = if hot { t.text } else { t.faint };
+        let stroke = egui::Stroke::new(1.3, color);
+        let last = self.config.last_backup.as_ref().filter(|(_, b)| *b == self.book.root).map(|(time, _)| *time);
+        let tip = if self.backup_job.is_some() {
+            painter.circle_stroke(c, 5.5, egui::Stroke::new(1.3, t.accent));
+            painter.circle_filled(c, 2.0, t.accent);
+            "backing up…".to_string()
+        } else if let Some(e) = &self.backup_error {
+            painter.circle_stroke(c, 6.5, egui::Stroke::new(1.3, t.accent));
+            painter.line_segment([c + vec2(0.0, -3.5), c + vec2(0.0, 1.0)], egui::Stroke::new(1.5, t.accent));
+            painter.circle_filled(c + vec2(0.0, 3.3), 0.9, t.accent);
+            format!("{e} · click to try again")
+        } else if self.config.backup.is_none() {
+            painter.circle_stroke(c, 5.5, stroke);
+            "no backup yet · click to choose a backup folder".into()
+        } else {
+            painter.line_segment([c + vec2(-5.0, 0.5), c + vec2(-1.5, 4.0)], stroke);
+            painter.line_segment([c + vec2(-1.5, 4.0), c + vec2(5.5, -4.0)], stroke);
+            let when = last.map(|t| history::when(t, history::now())).unwrap_or_else(|| "not yet".into());
+            format!("last backup: {when} · it runs when you close Vwriter · click to back up now")
+        };
+        if hot {
+            let galley = painter.layout_no_wrap(tip, FontId::proportional(13.0), t.text);
+            let at = Align2::RIGHT_BOTTOM.anchor_size(pos2(self.counter_rect.right() - 6.0, r.top() - 10.0), galley.size());
+            painter.rect(at.expand2(vec2(10.0, 6.0)), 5.0, t.panel, egui::Stroke::new(1.0, t.row), egui::StrokeKind::Outside);
+            painter.galley(at.min, galley, t.text);
+        }
+    }
+
     /// Writes the settings file with the open book, file and cursor.
     fn on_exit_save(&mut self) {
         self.config.book = Some(self.book.root.clone());
@@ -1251,6 +1539,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.pictures.receive(&ctx);
         self.poll_compile();
+        self.poll_backup();
         self.poll_update(&ctx);
 
         let full = ui.max_rect();
@@ -1292,6 +1581,8 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save();
+        self.keep_version();
+        self.backup_on_exit();
         self.on_exit_save();
     }
 }

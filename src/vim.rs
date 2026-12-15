@@ -72,6 +72,10 @@ pub enum Action {
     PlotBoard,
     /// Space m: the map page.
     Map,
+    /// Space h: earlier versions of the open file.
+    History,
+    /// Space b: copy the book into the backup folder now.
+    Backup,
     /// Copy this text to the system clipboard.
     Yank(String),
     /// Show a short message at the bottom.
@@ -263,7 +267,7 @@ fn parse(keys: &[char]) -> Parse {
         let rest: String = keys[1..].iter().collect();
         return match rest.as_str() {
             "" | "l" => Parse::Incomplete,
-            "e" | "ll" | "lv" | "w" | "q" | "g" | "o" | "p" | "m" => Parse::Done(None, Cmd::Leader(rest)),
+            "e" | "ll" | "lv" | "w" | "q" | "g" | "o" | "p" | "m" | "h" | "b" => Parse::Done(None, Cmd::Leader(rest)),
             _ => Parse::Invalid,
         };
     }
@@ -828,6 +832,8 @@ impl Vim {
                     "g" => Action::EditGoal,
                     "p" => Action::PlotBoard,
                     "m" => Action::Map,
+                    "h" => Action::History,
+                    "b" => Action::Backup,
                     _ => Action::OpenBook,
                 });
             }

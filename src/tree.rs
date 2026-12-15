@@ -246,6 +246,8 @@ impl Tree {
                 " o" => ev.push(TreeEvent::Action(Action::OpenBook)),
                 " p" => ev.push(TreeEvent::Action(Action::PlotBoard)),
                 " m" => ev.push(TreeEvent::Action(Action::Map)),
+                " h" => ev.push(TreeEvent::Action(Action::History)),
+                " b" => ev.push(TreeEvent::Action(Action::Backup)),
                 " q" => ev.push(TreeEvent::Action(Action::Quit)),
                 "gg" => self.selected = 0,
                 _ if seq.starts_with(" l") => ev.push(TreeEvent::Action(Action::Compile)),
@@ -470,6 +472,8 @@ impl Tree {
 
         self.rows.clear();
         let clip_path = self.clip.as_ref().map(|c| c.0.clone());
+        // the panel painter, kept for the prompt below the list
+        let panel = painter;
         let list = painter.with_clip_rect(Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), rect.bottom() - prompt_h)));
         let painter = &list;
         let mut extra = 0.0;
@@ -536,11 +540,12 @@ impl Tree {
 
         if let Some((_, input)) = &self.prompt {
             let y = rect.bottom() - prompt_h / 2.0;
-            painter.line_segment(
+            // (drawn with the panel painter: the list painter would clip it away)
+            panel.line_segment(
                 [pos2(rect.left() + 10.0, rect.bottom() - prompt_h), pos2(rect.right() - 10.0, rect.bottom() - prompt_h)],
                 Stroke::new(1.0, theme::t().row),
             );
-            input.draw(&painter.with_clip_rect(rect), pos2(rect.left() + 16.0, y), 14.5);
+            input.draw(&panel.with_clip_rect(rect), pos2(rect.left() + 16.0, y), 14.5);
         }
     }
 }

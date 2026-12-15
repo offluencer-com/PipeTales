@@ -1,6 +1,7 @@
 //! Vwriter: a minimal, fast writing app with Vim keys.
 //!
 //! The code is split into small parts:
+//! - `backup`  copy of the book in a backup folder
 //! - `buffer`  the text of the open file, undo/redo
 //! - `vim`     Vim keys (Normal, Insert, Visual, `:` commands)
 //! - `project` the book on disk: chapters, scenes, ideas, worldbuild, order
@@ -12,6 +13,8 @@
 //! - `settings` theme, fonts, sizes (the settings panel)
 //! - `update`  the update button (new version from GitHub)
 //! - `net`     downloads (through the curl program)
+//! - `history` earlier versions of every file (scene history)
+//! - `history_page` the History page (Space h)
 //! - `meta`    plot notes at the top of a scene (pov, status, summary)
 //! - `plot`    the plot board (Space p)
 //! - `map`     the map page (world map and region cards)
@@ -21,8 +24,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod backup;
 mod buffer;
 mod compile;
+mod history;
+mod history_page;
 mod input;
 mod map;
 mod meta;

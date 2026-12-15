@@ -16,7 +16,8 @@
 //!     map/               region cards; the world map picture is in map/.world-map
 //!   images/              pictures dropped into the app are copied here
 //!   build/               LaTeX output
-//!   .vwriter/            app data: trash, daily word log, LaTeX template
+//!   .vwriter/            app data: trash, history, daily word logs, LaTeX template,
+//!                        format.txt (the version of this layout)
 //! ```
 //!
 //! Order: every folder can hold a hidden `.order` file listing its entries
@@ -40,6 +41,11 @@ pub const META: &str = ".vwriter";
 pub const IMAGES: &str = "images";
 pub const BUILD: &str = "build";
 const ORDER_FILE: &str = ".order";
+/// Version of the book layout on disk. It goes up when the layout changes in
+/// a way older Vwriter versions would not understand.
+/// 1 = Vwriter 0.4: history, daily logs per device.
+pub const FORMAT_VERSION: u32 = 1;
+const FORMAT_FILE: &str = "format.txt";
 
 /// What kind of text a file is; decides the template and how it is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,7 +136,21 @@ impl Book {
             let title = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             fs::write(&book_file, format!("title: {title}\nauthor: \ndate: \n"))?;
         }
+        let format = root.join(META).join(FORMAT_FILE);
+        if !format.exists() {
+            crate::stats::write_atomic(&format, format!("{FORMAT_VERSION}\n").as_bytes())?;
+        }
         Ok(Book { root })
+    }
+
+    /// The format version written in the book (`format.txt`).
+    pub fn format_version(&self) -> u32 {
+        fs::read_to_string(self.root.join(META).join(FORMAT_FILE)).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(FORMAT_VERSION)
+    }
+
+    /// True when a newer Vwriter made this book.
+    pub fn needs_newer_app(&self) -> bool {
+        self.format_version() > FORMAT_VERSION
     }
 
     pub fn info(&self) -> BookInfo {
@@ -674,6 +694,12 @@ mod tests {
         let book = Book::open(&book.root).unwrap();
         assert!(book.map_dir().is_dir() && book.root.join(DEDICATION_FILE).is_file());
         assert!(!book.root.join("worldbuild/houses").exists());
+        // the format version is written once and read back
+        assert_eq!(book.format_version(), FORMAT_VERSION);
+        assert!(!book.needs_newer_app());
+        fs::write(book.root.join(META).join(FORMAT_FILE), "99\n").unwrap();
+        let book = Book::open(&book.root).unwrap();
+        assert!(book.needs_newer_app(), "a newer format is never overwritten");
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! Word counting, words written today, and the app settings file.
 //!
 //! Words today = words in all scenes now − words in all scenes when the day
-//! started. The start-of-day number is kept per book in
-//! `.vwriter/daily.txt` (one line per day: `2026-12-14 48211`).
+//! started. The start-of-day number is kept per book and per device in
+//! `.vwriter/daily/<device>.txt` (one line per day: `2026-12-14 48211`), so
+//! two computers sharing a book never write the same file.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,8 +38,15 @@ impl Daily {
 
     /// Loads today's starting total; if today is new, `current_total`
     /// becomes the start and is written down.
-    pub fn load(book_root: &Path, current_total: usize) -> Daily {
-        let file = book_root.join(META).join("daily.txt");
+    pub fn load(book_root: &Path, device: &str, current_total: usize) -> Daily {
+        let dir = book_root.join(META).join("daily");
+        let file = dir.join(format!("{}.txt", crate::history::safe_name(device)));
+        // books from before 0.4 had one file for all devices: it becomes this device's
+        let old = book_root.join(META).join("daily.txt");
+        if !file.exists() && old.is_file() {
+            let _ = fs::create_dir_all(&dir);
+            let _ = fs::rename(&old, &file);
+        }
         let date = today();
         let text = fs::read_to_string(&file).unwrap_or_default();
         let found = text.lines().rev().find_map(|l| {
@@ -107,6 +115,12 @@ pub struct Config {
     pub typeface: String,
     /// Colour theme (see `settings::THEMES`).
     pub theme: String,
+    /// Name of this computer, used in the book's history and daily logs.
+    pub device: String,
+    /// Folder the book is backed up into (None = no backup).
+    pub backup: Option<PathBuf>,
+    /// Last finished backup: (seconds, book folder).
+    pub last_backup: Option<(i64, PathBuf)>,
     /// Distance between lines, as a multiple of the font size.
     pub line_spacing: f32,
 }
@@ -129,6 +143,9 @@ impl Default for Config {
             typeface: crate::settings::FONTS[0].name.to_string(),
             theme: crate::settings::THEMES[0].name.to_string(),
             line_spacing: DEFAULT_LINE_SPACING,
+            device: String::new(),
+            backup: None,
+            last_backup: None,
         }
     }
 }
@@ -195,8 +212,16 @@ impl Config {
                 "font" => c.font = path(),
                 "typeface" if crate::settings::font_index(value).is_some() => c.typeface = value.to_string(),
                 "theme" if crate::settings::theme_index(value).is_some() => c.theme = value.to_string(),
+                "device" => c.device = value.to_string(),
+                "backup" => c.backup = path(),
+                "last_backup" => {
+                    c.last_backup = value.split_once(' ').and_then(|(t, b)| Some((t.parse().ok()?, PathBuf::from(b))));
+                }
                 _ => {}
             }
+        }
+        if c.device.trim().is_empty() {
+            c.device = computer_name();
         }
         c
     }
@@ -206,7 +231,9 @@ impl Config {
         format!(
             "# Vwriter settings (also changed from the Settings button in the tree)\nbook = {}\nfile = {}\nline = {}\n\
              col = {}\ngoal = {}\ntheme = {}\ntypeface = {}\nfont_size = {}\nline_spacing = {}\nwidth = {}\n\
-             # font = /path/to/font.ttf  (empty = the typeface above)\nfont = {}\n",
+             # font = /path/to/font.ttf  (empty = the typeface above)\nfont = {}\n\
+             # this computer's name (shown in the history of a scene)\ndevice = {}\n\
+             # the book is copied into this folder on every close and on Space b\nbackup = {}\nlast_backup = {}\n",
             p(&self.book),
             p(&self.file),
             self.line,
@@ -217,18 +244,45 @@ impl Config {
             self.font_size,
             self.line_spacing,
             self.width,
-            p(&self.font)
+            p(&self.font),
+            self.device,
+            p(&self.backup),
+            self.last_backup.as_ref().map(|(t, b)| format!("{t} {}", b.to_string_lossy())).unwrap_or_default(),
         )
     }
 
     pub fn load() -> Config {
-        fs::read_to_string(config_dir().join("config.txt")).map(|t| Config::parse(&t)).unwrap_or_default()
+        fs::read_to_string(config_dir().join("config.txt")).map(|t| Config::parse(&t)).unwrap_or_else(|_| Config::parse(""))
     }
 
     pub fn save(&self) {
         let dir = config_dir();
         let _ = fs::create_dir_all(&dir);
         let _ = write_atomic(&dir.join("config.txt"), self.to_text().as_bytes());
+    }
+}
+
+/// The computer's name (host name), or "Computer" when it cannot be found.
+pub fn computer_name() -> String {
+    let name = if cfg!(windows) {
+        std::env::var("COMPUTERNAME").ok()
+    } else {
+        ["/etc/hostname", "/proc/sys/kernel/hostname"]
+            .iter()
+            .find_map(|f| fs::read_to_string(f).ok())
+            .or_else(|| std::env::var("HOSTNAME").ok())
+    };
+    name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Computer".into())
+}
+
+/// "~/x" → the home folder + "/x".
+pub fn expand_home(path: &str) -> PathBuf {
+    let path = path.trim();
+    match path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        Some(rest) => std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .map(|h| PathBuf::from(h).join(rest))
+            .unwrap_or_else(|| PathBuf::from(path)),
+        None => PathBuf::from(path),
     }
 }
 
@@ -267,17 +321,32 @@ mod tests {
     #[test]
     fn daily_words_from_baseline() {
         let root = temp_dir("daily");
-        let mut d = Daily::load(&root, 1000);
+        let mut d = Daily::load(&root, "Laptop", 1000);
         assert_eq!(d.words_today(1000), 0);
         assert_eq!(d.words_today(1250), 250);
         assert_eq!(d.words_today(900), 0, "deleting more than written never goes negative");
         // reopening the same day keeps the morning number
-        let mut d2 = Daily::load(&root, 1250);
+        let mut d2 = Daily::load(&root, "Laptop", 1250);
         assert_eq!(d2.words_today(1300), 300);
         // an old day in the file does not count
-        fs::write(root.join(META).join("daily.txt"), "2000-01-01 5\n").unwrap();
-        let mut d3 = Daily::load(&root, 77);
+        fs::write(root.join(META).join("daily/Laptop.txt"), "2000-01-01 5\n").unwrap();
+        let mut d3 = Daily::load(&root, "Laptop", 77);
         assert_eq!(d3.words_today(80), 3);
+        // another device has its own file and its own morning number
+        let mut pc = Daily::load(&root, "PC", 500);
+        assert_eq!(pc.words_today(510), 10);
+        assert!(root.join(META).join("daily/PC.txt").is_file());
+    }
+
+    #[test]
+    fn old_daily_file_moves_to_this_device() {
+        let root = temp_dir("daily-old");
+        fs::create_dir_all(root.join(META)).unwrap();
+        fs::write(root.join(META).join("daily.txt"), format!("{} 100\n", today())).unwrap();
+        let mut d = Daily::load(&root, "Laptop", 150);
+        assert_eq!(d.words_today(150), 50, "this morning's number is kept");
+        assert!(!root.join(META).join("daily.txt").exists());
+        assert!(root.join(META).join("daily/Laptop.txt").is_file());
     }
 
     #[test]
@@ -294,9 +363,13 @@ mod tests {
             typeface: "Literata".into(),
             theme: "Paper".into(),
             line_spacing: 1.8,
+            device: "Vidan PC".into(),
+            backup: Some(PathBuf::from("/home/x/Proton Drive/Backup")),
+            last_backup: Some((1_800_000_000, PathBuf::from("/home/x/Knjiga"))),
         };
         assert_eq!(Config::parse(&c.to_text()), c);
-        assert_eq!(Config::parse("garbage\ngoal = x"), Config::default());
+        assert_eq!(Config::parse("garbage\ngoal = x"), Config { device: computer_name(), ..Config::default() });
+        assert!(!Config::parse("").device.is_empty(), "the device gets the computer's name");
         // unknown names and wild numbers fall back to safe values
         let c = Config::parse("theme = Neon\ntypeface = Comic\nline_spacing = 99\nfont_size = 1");
         assert_eq!((c.theme.as_str(), c.typeface.as_str()), ("Dark", "EB Garamond"));

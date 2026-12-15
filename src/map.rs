@@ -152,6 +152,7 @@ impl MapView {
                 " m" => vec![MapEvent::Close],
                 " e" => vec![MapEvent::Action(Action::ToggleTree)],
                 " p" => vec![MapEvent::Action(Action::PlotBoard)],
+                " b" => vec![MapEvent::Action(Action::Backup)],
                 "gg" => {
                     self.selected = 0;
                     Vec::new()

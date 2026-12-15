@@ -1,15 +1,18 @@
 //! Settings panel (button "settings" under the tree): theme, font, font
-//! size, line spacing and text width. Every change shows at once in the
-//! text next to the panel and is saved to the settings file.
+//! size, line spacing, text width, this computer's name and the backup
+//! folder. Every change shows at once in the text next to the panel and is
+//! saved to the settings file.
 //!
 //! Keys: j/k choose a row, h/l (or ←/→, Enter) change it, r resets the row,
-//! Esc or q closes. The mouse works too: click ‹ or ›.
+//! Esc or q closes. The mouse works too: click ‹ or ›. The name and the
+//! folder are typed in the line at the bottom of the window.
 
 use std::sync::Arc;
 
 use eframe::egui::{self, Align2, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
 
-use crate::stats::{Config, DEFAULT_FONT_SIZE, DEFAULT_LINE_SPACING, DEFAULT_WIDTH};
+use crate::input::{InputResult, LineInput};
+use crate::stats::{self, Config, DEFAULT_FONT_SIZE, DEFAULT_LINE_SPACING, DEFAULT_WIDTH};
 use crate::view::theme;
 use crate::vim::{Key, KeyPress};
 
@@ -82,10 +85,17 @@ enum Row {
     Size,
     Spacing,
     Width,
+    Device,
+    Backup,
     Reset,
 }
 
-const ROWS: [Row; 6] = [Row::Theme, Row::Font, Row::Size, Row::Spacing, Row::Width, Row::Reset];
+const ROWS: [Row; 8] = [Row::Theme, Row::Font, Row::Size, Row::Spacing, Row::Width, Row::Device, Row::Backup, Row::Reset];
+
+/// Rows whose value is typed, not chosen with ‹ ›.
+fn is_typed(row: Row) -> bool {
+    matches!(row, Row::Device | Row::Backup)
+}
 
 /// What changed, so the app knows what to redo.
 #[derive(Debug, PartialEq)]
@@ -94,20 +104,71 @@ pub enum Change {
     Close,
     /// Saved; `fonts` says whether the font must be reloaded, `theme` the colours.
     Saved { fonts: bool, theme: bool },
+    /// Something to tell (for example a folder that cannot be made).
+    Message(String),
 }
 
 pub struct Settings {
     selected: usize,
     /// Clickable spots from the last frame: (area, row, step).
     hits: Vec<(Rect, usize, i32)>,
+    /// Typing the device name or the backup folder (shown by the app at the
+    /// bottom of the window, where long paths fit).
+    prompt: Option<LineInput>,
 }
 
 impl Settings {
     pub fn new() -> Self {
-        Settings { selected: 0, hits: Vec::new() }
+        Settings { selected: 0, hits: Vec::new(), prompt: None }
+    }
+
+    /// Opens the panel on the backup folder, ready to type it.
+    pub fn edit_backup(config: &Config) -> Self {
+        let mut s = Settings::new();
+        s.selected = ROWS.iter().position(|r| *r == Row::Backup).unwrap_or(0);
+        s.start_typing(config);
+        s
+    }
+
+    pub fn prompt(&self) -> Option<&LineInput> {
+        self.prompt.as_ref()
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if let Some(p) = self.prompt.as_mut() {
+            p.paste(text);
+        }
+    }
+
+    fn start_typing(&mut self, config: &Config) {
+        self.prompt = match ROWS[self.selected] {
+            Row::Device => Some(LineInput::new("device name:", &config.device)),
+            Row::Backup => {
+                let now = config.backup.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                Some(LineInput::new("backup folder:", &now))
+            }
+            _ => None,
+        };
     }
 
     pub fn handle_key(&mut self, k: KeyPress, config: &mut Config) -> Change {
+        if let Some(input) = self.prompt.as_mut() {
+            return match input.handle(k) {
+                InputResult::Pending => Change::Nothing,
+                InputResult::Cancel => {
+                    self.prompt = None;
+                    Change::Nothing
+                }
+                InputResult::Done(text) => {
+                    self.prompt = None;
+                    set_typed(ROWS[self.selected], &text, config)
+                }
+            };
+        }
+        if is_typed(ROWS[self.selected]) && matches!((k.key, k.ctrl), (Key::Char('l') | Key::Right | Key::Enter | Key::Char(' '), false)) {
+            self.start_typing(config);
+            return Change::Nothing;
+        }
         let step = match (k.key, k.ctrl) {
             (Key::Esc, _) | (Key::Char('q'), false) => return Change::Close,
             (Key::Char('j') | Key::Down | Key::Tab, false) => {
@@ -138,6 +199,11 @@ impl Settings {
     pub fn click(&mut self, pos: Pos2, config: &mut Config) -> Change {
         let Some(&(_, row, step)) = self.hits.iter().find(|(r, _, _)| r.contains(pos)) else { return Change::Nothing };
         self.selected = row;
+        self.prompt = None;
+        if is_typed(ROWS[row]) {
+            self.start_typing(config);
+            return Change::Nothing;
+        }
         if step == 0 && ROWS[row] != Row::Reset {
             return Change::Nothing; // a click on the name only selects the row
         }
@@ -166,6 +232,15 @@ impl Settings {
             }
             let (name, value) = describe(*row, config);
             painter.text(pos2(left, cy), Align2::LEFT_CENTER, name, FontId::proportional(14.5), t.faint);
+            if is_typed(*row) {
+                // a typed value: no arrows, a click opens the typing line
+                let value_r = Rect::from_min_max(pos2(rect.center().x - 10.0, r.top()), pos2(rect.right() - 16.0, r.bottom()));
+                let color = if value == "off" { t.faint } else { t.text };
+                painter.with_clip_rect(value_r).text(pos2(value_r.right(), cy), Align2::RIGHT_CENTER, value, FontId::proportional(14.5), color);
+                self.hits.push((r, i, 0));
+                y += row_h;
+                continue;
+            }
             // value with ‹ › arrows, right-aligned
             let right = rect.right() - 16.0;
             let next = Rect::from_center_size(pos2(right - 8.0, cy), vec2(24.0, row_h));
@@ -182,7 +257,7 @@ impl Settings {
             self.hits.push((r, i, 0));
             y += row_h;
         }
-        let hint = "j k  ·  h l  ·  r reset  ·  Esc";
+        let hint = if self.prompt.is_some() { "type below  ·  Enter save  ·  Esc cancel" } else { "j k  ·  h l  ·  r reset  ·  Esc" };
         painter.text(pos2(rect.left() + 18.0, y + 22.0), Align2::LEFT_CENTER, hint, FontId::proportional(12.5), t.faint);
         let version = format!("Vwriter {}", env!("CARGO_PKG_VERSION"));
         painter.text(pos2(rect.left() + 18.0, y + 44.0), Align2::LEFT_CENTER, version, FontId::proportional(12.5), t.faint);
@@ -203,6 +278,11 @@ fn describe(row: Row, c: &Config) -> (&'static str, String) {
         Row::Size => ("Font size", format!("{}{}", c.font_size, default(c.font_size == DEFAULT_FONT_SIZE))),
         Row::Spacing => ("Line spacing", format!("{:.2}{}", c.line_spacing, default(c.line_spacing == DEFAULT_LINE_SPACING))),
         Row::Width => ("Text width", format!("{}{}", c.width, default(c.width == DEFAULT_WIDTH))),
+        Row::Device => ("Device name", c.device.clone()),
+        Row::Backup => (
+            "Backup folder",
+            c.backup.as_ref().map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string_lossy().to_string())).unwrap_or_else(|| "off".into()),
+        ),
         Row::Reset => ("", String::new()),
     }
 }
@@ -242,7 +322,18 @@ fn change(row: Row, step: i32, c: &mut Config) -> Change {
         Row::Width => {
             c.width = if step == 0 { DEFAULT_WIDTH } else { ((c.width / 20.0).round() * 20.0 + step as f32 * 20.0).clamp(400.0, 1400.0) };
         }
+        Row::Device => {
+            if step == 0 {
+                c.device = stats::computer_name();
+            }
+        }
+        Row::Backup => {
+            if step == 0 {
+                c.backup = None;
+            }
+        }
         Row::Reset => {
+            // (the device name and the backup folder stay: they are not looks)
             c.theme = THEMES[0].name.into();
             c.font = None;
             c.typeface = FONTS[0].name.into();
@@ -256,6 +347,38 @@ fn change(row: Row, step: i32, c: &mut Config) -> Change {
     }
     c.save();
     Change::Saved { fonts: c.typeface != before.typeface || c.font != before.font, theme: c.theme != before.theme }
+}
+
+/// Saves a typed value (device name or backup folder).
+fn set_typed(row: Row, text: &str, c: &mut Config) -> Change {
+    let before = c.clone();
+    match row {
+        Row::Device => {
+            let name = text.trim();
+            c.device = if name.is_empty() { stats::computer_name() } else { name.to_string() };
+        }
+        Row::Backup => {
+            let text = text.trim();
+            if text.is_empty() {
+                c.backup = None;
+            } else {
+                let folder = stats::expand_home(text);
+                if !folder.is_absolute() {
+                    return Change::Message("write the whole path of the folder, e.g. ~/Proton Drive/Backup".into());
+                }
+                if let Err(e) = std::fs::create_dir_all(&folder) {
+                    return Change::Message(format!("cannot use that folder: {e}"));
+                }
+                c.backup = Some(folder);
+            }
+        }
+        _ => {}
+    }
+    if *c == before {
+        return Change::Nothing;
+    }
+    c.save();
+    Change::Saved { fonts: false, theme: false }
 }
 
 #[cfg(test)]
@@ -325,12 +448,51 @@ mod tests {
         assert_eq!(s.handle_key(key('h'), &mut c), Change::Nothing);
         s.handle_key(key('G'), &mut c);
         s.handle_key(KeyPress::plain(Key::Enter), &mut c);
+        assert!(s.prompt().is_none(), "the last row is reset, not a typed value");
         let d = Config::default();
         assert_eq!((c.theme.clone(), c.typeface.clone(), c.line_spacing), (d.theme, d.typeface, d.line_spacing));
         assert_eq!(s.handle_key(KeyPress::plain(Key::Esc), &mut c), Change::Close);
         // the choices were saved
         let saved = Config::load();
         assert_eq!(saved.line_spacing, DEFAULT_LINE_SPACING);
+    }
+
+    #[test]
+    fn typing_the_device_name_and_backup_folder() {
+        let mut c = isolated();
+        c.device = "Laptop".into();
+        let mut s = Settings::new();
+        for _ in 0..5 {
+            s.handle_key(key('j'), &mut c);
+        }
+        s.handle_key(KeyPress::plain(Key::Enter), &mut c);
+        assert_eq!(s.prompt().map(|p| p.text.as_str()), Some("Laptop"));
+        s.handle_key(KeyPress::ctrl('u'), &mut c);
+        for ch in "Moj PC".chars() {
+            s.handle_key(key(ch), &mut c);
+        }
+        assert_eq!(s.handle_key(KeyPress::plain(Key::Enter), &mut c), Change::Saved { fonts: false, theme: false });
+        assert_eq!(c.device, "Moj PC");
+        // the backup folder: made when it does not exist yet
+        let folder = crate::project::tests_support::temp_dir("settings-backup").join("Proton Drive");
+        let mut s = Settings::edit_backup(&c);
+        s.paste(&folder.to_string_lossy());
+        assert!(matches!(s.handle_key(KeyPress::plain(Key::Enter), &mut c), Change::Saved { .. }));
+        assert_eq!(c.backup.as_deref(), Some(folder.as_path()));
+        assert!(folder.is_dir());
+        let mut s = Settings::edit_backup(&c);
+        s.handle_key(KeyPress::ctrl('u'), &mut c);
+        for ch in "relative/path".chars() {
+            s.handle_key(key(ch), &mut c);
+        }
+        assert!(matches!(s.handle_key(KeyPress::plain(Key::Enter), &mut c), Change::Message(_)));
+        assert_eq!(c.backup.as_deref(), Some(folder.as_path()), "a bad path changes nothing");
+        // r turns the backup off; "reset to defaults" keeps both values
+        s.handle_key(key('r'), &mut c);
+        assert_eq!(c.backup, None);
+        s.handle_key(key('G'), &mut c);
+        s.handle_key(KeyPress::plain(Key::Enter), &mut c);
+        assert_eq!(c.device, "Moj PC");
     }
 
     #[test]

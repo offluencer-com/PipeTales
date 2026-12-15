@@ -1,6 +1,6 @@
 # pipeTales
 
-<img src="assets/icon.png" width="96" align="right" alt="pipeTales icon: a white pipe on dark brown">
+<img src="assets/icon.png" width="96" align="right" alt="pipeTales icon: a churchwarden pipe">
 
 A minimal, fast app for writing novels, with Vim keys. Runs on Linux and Windows.
 

@@ -1,4 +1,4 @@
-//! The app's icon: a white pipe on dark brown (`assets/icon.svg`).
+//! The app's icon: a churchwarden pipe on dark green and wood brown (`assets/icon.svg`).
 //! The window gets it from raw pixels made once from that drawing
 //! (`magick assets/icon.png -resize 128x128 rgba:assets/icon-128.rgba`),
 //! so no picture decoder is needed. The Windows program file gets

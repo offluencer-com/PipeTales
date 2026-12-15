@@ -8,6 +8,7 @@
 //! - `vim`     Vim keys (Normal, Insert, Visual, `:` commands)
 //! - `project` the book on disk: chapters, scenes, ideas, worldbuild, order
 //! - `compile` text → LaTeX → PDF
+//! - `emphasis` *italic* and **bold**: the rule, and Ctrl+I / Ctrl+B
 //! - `stats`   word count, daily goal, settings file
 //! - `view`    drawing the text (typewriter scrolling, pictures)
 //! - `tree`    the side tree (nvim-tree keys)
@@ -35,6 +36,7 @@ mod archive;
 mod backup;
 mod buffer;
 mod compile;
+mod emphasis;
 mod history;
 mod history_page;
 mod input;

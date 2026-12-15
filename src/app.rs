@@ -806,6 +806,16 @@ impl App {
             Cmd::KeysSettings => self.show_settings(Section::Keys),
             Cmd::BackupSettings => self.show_settings(Section::Backup),
             Cmd::CheckUpdates => self.updater.press(ctx),
+            Cmd::Bold | Cmd::Italic => {
+                if !(self.editor_has_keys() && self.file.is_some()) {
+                    return self.say("bold and italic are for the text: open a scene first".into());
+                }
+                let mut actions = Vec::new();
+                self.vim.emphasis(&mut self.buf, cmd == Cmd::Bold, &mut actions);
+                for a in actions {
+                    self.run_action(a, ctx);
+                }
+            }
             Cmd::ExportProject => self.start_transfer(true, ctx),
             Cmd::ImportProject => self.start_transfer(false, ctx),
             Cmd::ShowFolder => {

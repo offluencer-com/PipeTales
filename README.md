@@ -83,7 +83,12 @@ The order of chapters and scenes is the order in the side tree (move items with
 
 - Every Enter starts a new paragraph; paragraphs are shown indented, like in a book.
 - `--` turns into a long dialogue dash `—` as you type.
-- `*italic*` and `**bold**` become italic and bold in the PDF.
+- `*italic*` and `**bold**` become italic and bold in the PDF. In the editor
+  they are already shown slanted and bold; the stars are hidden except on the
+  paragraph you are in.
+- **Ctrl+B** bold, **Ctrl+I** italic: on the selection, on the word under the
+  cursor (Vim Normal mode), or on and off while typing. Pressed again, they take
+  it away.
 - A line with only `***` is a scene break (ornament) inside a scene. Between the
   scenes of a chapter the ornament is added automatically.
 - The first letter of every chapter is a drop cap in the PDF.

@@ -21,6 +21,8 @@ use crate::vim::Action;
 /// A command of the app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cmd {
+    Bold,
+    Italic,
     ToggleTree,
     FocusTree,
     FocusText,
@@ -59,6 +61,8 @@ pub struct Info {
 
 /// All commands, in the order Settings shows them.
 pub const COMMANDS: &[Info] = &[
+    Info { cmd: Cmd::Bold, id: "bold", name: "Bold", group: "Writing", words: "strong heavy emphasis format", default: &["Ctrl+B"] },
+    Info { cmd: Cmd::Italic, id: "italic", name: "Italic", group: "Writing", words: "emphasis slanted cursive format kurziv", default: &["Ctrl+I"] },
     Info { cmd: Cmd::Save, id: "save", name: "Save", group: "Writing", words: "write", default: &["Space w", "Ctrl+S"] },
     Info { cmd: Cmd::Goal, id: "goal", name: "Daily goal", group: "Writing", words: "words target count", default: &["Space g", "Ctrl+G"] },
     Info { cmd: Cmd::History, id: "history", name: "History of this file", group: "Writing", words: "versions restore undo older scene", default: &["Space h", "Ctrl+Shift+H"] },
@@ -125,7 +129,7 @@ impl Cmd {
             Cmd::OpenBook => Action::OpenBook,
             Cmd::Settings => Action::Settings,
             Cmd::Quit => Action::Quit,
-            Cmd::ShowFolder | Cmd::ExportProject | Cmd::ImportProject | Cmd::BackupSettings | Cmd::KeysSettings | Cmd::Palette | Cmd::CheckUpdates => return None,
+            Cmd::Bold | Cmd::Italic | Cmd::ShowFolder | Cmd::ExportProject | Cmd::ImportProject | Cmd::BackupSettings | Cmd::KeysSettings | Cmd::Palette | Cmd::CheckUpdates => return None,
         })
     }
 }
@@ -150,8 +154,6 @@ const RESERVED: &[egui::Key] = &[
     egui::Key::D, // half page down
     egui::Key::U, // half page up
     egui::Key::F, // page down
-    egui::Key::B, // bold (later); page up in Vim
-    egui::Key::I, // italic (later)
     egui::Key::W, // delete a word while typing a name
     egui::Key::OpenBracket, // Escape
     egui::Key::Plus,

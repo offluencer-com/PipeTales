@@ -187,6 +187,25 @@ impl TextLayout {
 
     /// Like `galley`, for a narrower column.
     fn galley_w(&self, text: &str, width: f32) -> Arc<Galley> {
+        self.galley_full(text, width, true, None)
+    }
+
+    /// A paragraph away from the cursor: the stars of *italic* and **bold**
+    /// almost vanish (they stay in the text, only drawn tiny and clear).
+    fn galley_shown(&self, text: &str, cursor_here: bool) -> Arc<Galley> {
+        self.galley_full(text, self.width, cursor_here, None)
+    }
+
+    /// The bold words once more, drawn a hair to the right of the paragraph:
+    /// that makes them heavier without loading a second font file.
+    fn bold_overlay(&self, text: &str, cursor_here: bool) -> Option<Arc<Galley>> {
+        let spans = crate::emphasis::spans(text);
+        spans.iter().any(|s| s.bold && !s.mark).then(|| self.galley_full(text, self.width, cursor_here, Some(&spans)))
+    }
+
+    /// Lays out a paragraph. `bold_only`: draw only the bold words (see
+    /// `bold_overlay`), with exactly the same layout.
+    fn galley_full(&self, text: &str, width: f32, show_marks: bool, bold_only: Option<&[crate::emphasis::Span]>) -> Arc<Galley> {
         let size = self.font_size;
         let spacing = self.spacing;
         let mut job = LayoutJob::default();
@@ -217,7 +236,37 @@ impl TextLayout {
             job.append(&text[colon..], 0.0, fmt(size, theme::t().text));
         } else {
             let indent = if self.indent && !text.is_empty() { size * 1.5 } else { 0.0 };
-            job.append(text, indent, fmt(size, theme::t().text));
+            let owned;
+            let spans = match bold_only {
+                Some(s) => s,
+                None => {
+                    owned = crate::emphasis::spans(text);
+                    &owned
+                }
+            };
+            if spans.is_empty() {
+                job.append(text, indent, fmt(size, theme::t().text));
+            } else {
+                // character → byte positions, to cut the text into pieces
+                let bytes: Vec<usize> = text.char_indices().map(|(b, _)| b).chain([text.len()]).collect();
+                for (n, sp) in spans.iter().enumerate() {
+                    let piece = &text[bytes[sp.start]..bytes[sp.end]];
+                    let hidden = sp.mark && !show_marks;
+                    let mut color = if sp.mark { theme::t().faint } else { theme::t().text };
+                    if hidden || bold_only.is_some() && !(sp.bold && !sp.mark) {
+                        color = Color32::TRANSPARENT;
+                    }
+                    let mut f = fmt(if hidden { 1.0 } else { size }, color);
+                    f.line_height = Some((size * spacing).round());
+                    f.italics = sp.italic && !sp.mark;
+                    if hidden {
+                        // egui gives each glyph at least 2 px: take it back,
+                        // so hidden stars leave no gap
+                        f.extra_letter_spacing = -2.0;
+                    }
+                    job.append(piece, if n == 0 { indent } else { 0.0 }, f);
+                }
+            }
         }
         self.ctx.fonts_mut(|f| f.layout_job(job))
     }
@@ -500,7 +549,7 @@ impl Editor<'_> {
             };
             return Block::Picture { style, path: full, size };
         }
-        Block::Text(self.layout.galley(text))
+        Block::Text(self.layout.galley_shown(text, line == cursor_line))
     }
 
     fn height(block: &Block) -> f32 {
@@ -557,6 +606,10 @@ impl Editor<'_> {
                     }
                     let rect = Rect::from_min_size(origin, vec2(self.layout.width, g.size().y));
                     self.painter.galley(origin, g.clone(), theme::t().text);
+                    if let Some(bold) = self.layout.bold_overlay(buf.line(line), line == cur.line) {
+                        let dx = (self.layout.font_size / 36.0).max(0.45);
+                        self.painter.galley(origin + vec2(dx, 0.0), bold, theme::t().text);
+                    }
                     if line == cur.line {
                         self.draw_cursor(buf, &g, origin, mode);
                     }

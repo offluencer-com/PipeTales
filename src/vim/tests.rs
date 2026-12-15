@@ -428,3 +428,79 @@ fn standard_find_copy_cut_paste_and_mouse() {
     vim.set_standard(false);
     assert!(vim.is_idle());
 }
+
+// ----------------------------------------------------------------------
+// Ctrl+B / Ctrl+I
+// ----------------------------------------------------------------------
+
+fn emph(standard: bool, text: &str, ks: &str, strong: bool) -> (String, Pos, Vec<Action>) {
+    let mut buf = Buffer::from_text(text);
+    let mut vim = Vim::new();
+    vim.set_standard(standard);
+    let mut actions = Vec::new();
+    for k in keys(ks) {
+        vim.handle_key(&mut buf, &mut OneRowPerLine, k, &mut actions);
+    }
+    vim.emphasis(&mut buf, strong, &mut actions);
+    (buf.to_text().trim_end_matches('\n').to_string(), buf.cursor, actions)
+}
+
+#[test]
+fn bold_and_italic_in_vim() {
+    // Normal mode: the word under the cursor, and again to take it away
+    assert_eq!(emph(false, "Vladis spava", "w", false).0, "Vladis *spava*");
+    assert_eq!(emph(false, "Vladis *spava*", "fp", false).0, "Vladis spava");
+    assert_eq!(emph(false, "Vladis spava", "", true).0, "**Vladis** spava");
+    // on a space: a hint, nothing changes
+    let (t, _, a) = emph(false, "Vladis spava", "6l", true);
+    assert_eq!((t.as_str(), a.len()), ("Vladis spava", 1));
+    // Visual: the selection; undo brings it back in one step
+    assert_eq!(emph(false, "Vladis spava dugo", "wve", true).0, "Vladis **spava** dugo");
+    let mut buf = Buffer::from_text("Vladis spava");
+    let mut vim = Vim::new();
+    vim.emphasis(&mut buf, false, &mut Vec::new());
+    vim.handle_key(&mut buf, &mut OneRowPerLine, KeyPress::ch('u'), &mut Vec::new());
+    assert_eq!(buf.to_text(), "Vladis spava\n");
+    // Insert mode: on, type, off, type on
+    let mut buf = Buffer::from_text("");
+    let mut vim = Vim::new();
+    let mut a = Vec::new();
+    for k in keys("iRekao je ") {
+        vim.handle_key(&mut buf, &mut OneRowPerLine, k, &mut a);
+    }
+    vim.emphasis(&mut buf, false, &mut a);
+    for k in keys("tiho") {
+        vim.handle_key(&mut buf, &mut OneRowPerLine, k, &mut a);
+    }
+    vim.emphasis(&mut buf, false, &mut a);
+    for k in keys(" i otišao") {
+        vim.handle_key(&mut buf, &mut OneRowPerLine, k, &mut a);
+    }
+    assert_eq!(buf.to_text(), "Rekao je *tiho* i otišao\n");
+    // a selection over two paragraphs is refused
+    let (t, _, a) = emph(false, "jedan\ndva", "vj", true);
+    assert_eq!((t.as_str(), a.len()), ("jedan\ndva", 1));
+}
+
+#[test]
+fn bold_and_italic_in_standard_typing() {
+    let (t, cur, _) = emph(true, "Vladis spava", "<End><S-Left><S-Left><S-Left><S-Left><S-Left>", true);
+    assert_eq!((t.as_str(), cur), ("Vladis **spava**", Pos::new(0, 16)));
+    // typing: on, word, off
+    let mut buf = Buffer::from_text("");
+    let mut vim = Vim::new();
+    vim.set_standard(true);
+    let mut a = Vec::new();
+    for k in keys("Rekao je ") {
+        vim.handle_key(&mut buf, &mut OneRowPerLine, k, &mut a);
+    }
+    vim.emphasis(&mut buf, true, &mut a);
+    for k in keys("glasno") {
+        vim.handle_key(&mut buf, &mut OneRowPerLine, k, &mut a);
+    }
+    vim.emphasis(&mut buf, true, &mut a);
+    for k in keys(".") {
+        vim.handle_key(&mut buf, &mut OneRowPerLine, k, &mut a);
+    }
+    assert_eq!(buf.to_text(), "Rekao je **glasno**.\n");
+}

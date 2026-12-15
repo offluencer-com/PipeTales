@@ -49,28 +49,7 @@ pub fn escape(s: &str) -> String {
     out
 }
 
-/// Position of the closing `*` / `**` for an opening one ending at `from`.
-fn find_closing(chars: &[char], from: usize, strong: bool) -> Option<usize> {
-    let mut j = from;
-    while j < chars.len() {
-        if chars[j] == '*' {
-            let double = j + 1 < chars.len() && chars[j + 1] == '*';
-            if strong && double {
-                return Some(j);
-            }
-            if !strong && !double {
-                return Some(j);
-            }
-            if !strong && double {
-                // skip a "**" pair inside italic text
-                j += 2;
-                continue;
-            }
-        }
-        j += 1;
-    }
-    None
-}
+use crate::emphasis::find_closing;
 
 /// One paragraph of scene text to LaTeX: escaping, dashes and emphasis.
 pub fn inline_to_latex(s: &str) -> String {
@@ -535,6 +514,7 @@ mod tests {
         assert_eq!(inline_to_latex("*Znači istina je*, pomisli."), "\\emph{Znači istina je}, pomisli.");
         assert_eq!(inline_to_latex("**jako** i *malo*"), "\\textbf{jako} i \\emph{malo}");
         assert_eq!(inline_to_latex("*a **b** c*"), "\\emph{a \\textbf{b} c}");
+        assert_eq!(inline_to_latex("***oboje***"), "\\textbf{\\emph{oboje}}");
         assert_eq!(inline_to_latex("2 * 3 = 6"), "2 * 3 = 6");
         assert_eq!(inline_to_latex("zvjezdica* sama"), "zvjezdica* sama");
         assert_eq!(inline_to_latex("**"), "**");

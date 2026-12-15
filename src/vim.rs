@@ -707,6 +707,69 @@ impl Vim {
         }
     }
 
+    /// Ctrl+B (`strong`) / Ctrl+I: bold or italic on the selection, on the
+    /// word under the cursor (Vim Normal mode), or on and off while typing.
+    /// Pressed again, it takes the stars away (see `emphasis.rs`).
+    pub fn emphasis(&mut self, buf: &mut Buffer, strong: bool, actions: &mut Vec<Action>) {
+        let range = if self.standard {
+            self.std_selection(buf)
+        } else if matches!(self.mode, Mode::Visual | Mode::VisualLine) {
+            Some(match self.visual_range(buf) {
+                Range::Chars(a, b) => (a, b),
+                Range::Lines(f, t) => (Pos::new(f, 0), Pos::new(t, buf.line_len(t))),
+            })
+        } else if self.mode == Mode::Normal {
+            let p = buf.cursor;
+            let chars: Vec<char> = buf.line(p.line).chars().collect();
+            let is_word = |c: char| c.is_alphanumeric() || c == '\'' || c == '-';
+            if !chars.get(p.col).is_some_and(|c| is_word(*c)) {
+                actions.push(Action::Message("put the cursor on a word, or select the text".into()));
+                return;
+            }
+            let (mut a, mut b) = (p.col, p.col + 1);
+            while a > 0 && is_word(chars[a - 1]) {
+                a -= 1;
+            }
+            while b < chars.len() && is_word(chars[b]) {
+                b += 1;
+            }
+            Some((Pos::new(p.line, a), Pos::new(p.line, b)))
+        } else {
+            None
+        };
+        match range {
+            Some((a, mut b)) => {
+                // a selection up to the end of its line reaches the next one's start
+                if b.line == a.line + 1 && b.col == 0 {
+                    b = Pos::new(a.line, buf.line_len(a.line));
+                }
+                if a.line != b.line {
+                    actions.push(Action::Message("bold and italic work inside one paragraph: select less".into()));
+                    return;
+                }
+                buf.checkpoint();
+                let end = crate::emphasis::toggle(buf, a.line, a.col, b.col, strong);
+                self.sel = None;
+                self.edit = None;
+                if self.standard {
+                    buf.cursor = Pos::new(a.line, end);
+                } else {
+                    self.pending.clear();
+                    self.mode = Mode::Normal;
+                    buf.cursor = buf.clamp(Pos::new(a.line, end.saturating_sub(1)), false);
+                }
+            }
+            None if self.mode == Mode::Insert => {
+                if self.standard {
+                    buf.checkpoint();
+                    self.edit = None;
+                }
+                buf.cursor = crate::emphasis::toggle_typing(buf, buf.cursor, strong);
+            }
+            None => {}
+        }
+    }
+
     /// Ctrl+A: select the whole file.
     pub fn select_all(&mut self, buf: &mut Buffer) {
         if self.standard {

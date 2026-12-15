@@ -13,7 +13,8 @@ use eframe::egui;
 
 use crate::net;
 
-const REPO: &str = "offluencer-com/vwriter";
+/// (Renamed from offluencer-com/vwriter; GitHub sends the old address here, so old versions still update.)
+const REPO: &str = "offluencer-com/PipeTales";
 
 /// Name of the program file in a GitHub release, for this system.
 /// (Releases also carry the old `vwriter-…` names, which Vwriter 0.4–0.5 look for.)

@@ -15,7 +15,7 @@ about 18 MB of memory (plus the graphics driver's shared libraries).
 
 ## Download
 
-Grab the latest build from [Releases](https://github.com/offluencer-com/vwriter/releases):
+Grab the latest build from [Releases](https://github.com/offluencer-com/PipeTales/releases):
 
 - **Windows:** `pipetales-windows-x86_64.exe`. No installer, just run it. The exe is not
   code-signed, so on first launch Windows may show *"Windows protected your PC"*:

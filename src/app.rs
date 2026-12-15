@@ -884,6 +884,41 @@ impl App {
         self.message = Some((what.into(), Instant::now() + Duration::from_secs(3600)));
     }
 
+    /// Open another book: the system's folder window, in the background.
+    /// If that window cannot open (or in a test), the folder is typed.
+    fn start_open_book(&mut self, ctx: &egui::Context) {
+        #[cfg(debug_assertions)]
+        let typed = self.script.is_some();
+        #[cfg(not(debug_assertions))]
+        let typed = false;
+        if typed || self.transfer_rx.is_some() {
+            let root = self.book.root.to_string_lossy().to_string();
+            self.book_input = Some(LineInput::new("book folder:", &root));
+            return;
+        }
+        self.save();
+        let parent = self.book.root.parent().map(Path::to_path_buf).unwrap_or_else(|| self.book.root.clone());
+        let (tx, rx) = channel();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let asked = Instant::now();
+            let answer = rfd::FileDialog::new().set_title("Open a book (its folder)").set_directory(&parent).pick_folder();
+            let done = match answer {
+                Some(folder) => match project::book_for_folder(&folder) {
+                    Ok(book) => Transfer::Opened(book),
+                    Err(e) => Transfer::Failed(e),
+                },
+                // no answer at once: the window could not open
+                None if asked.elapsed() < Duration::from_millis(400) => Transfer::NoWindow,
+                None => Transfer::Cancelled,
+            };
+            let _ = tx.send(done);
+            ctx2.request_repaint();
+        });
+        self.transfer_rx = Some(rx);
+        self.message = Some(("choose the book's folder in the window that opened…".into(), Instant::now() + Duration::from_secs(3600)));
+    }
+
     fn poll_transfer(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.transfer_rx else { return };
         let done = match rx.try_recv() {
@@ -903,6 +938,12 @@ impl App {
             Transfer::Imported(book) => {
                 self.open_book(&book.to_string_lossy(), ctx);
                 self.say(format!("imported: {}", book.display()));
+            }
+            Transfer::Opened(book) => self.open_book(&book.to_string_lossy(), ctx),
+            Transfer::NoWindow => {
+                let root = self.book.root.to_string_lossy().to_string();
+                self.book_input = Some(LineInput::new("book folder:", &root));
+                self.say("the folder window could not open: type the book's folder".into());
             }
         }
     }
@@ -1291,10 +1332,7 @@ impl App {
                 let g = if self.config.goal > 0 { self.config.goal.to_string() } else { String::new() };
                 self.goal_input = Some(LineInput::new("daily goal:", &g));
             }
-            Action::OpenBook => {
-                let root = self.book.root.to_string_lossy().to_string();
-                self.book_input = Some(LineInput::new("book folder:", &root));
-            }
+            Action::OpenBook => self.start_open_book(ctx),
             Action::PlotBoard => match self.page {
                 Page::Plot(_) => self.page = Page::Text,
                 _ => self.open_page(true),
@@ -2001,6 +2039,10 @@ enum Transfer {
     Failed(String),
     Exported(PathBuf, usize),
     Imported(PathBuf),
+    /// A book chosen in the folder window.
+    Opened(PathBuf),
+    /// The folder window could not open.
+    NoWindow,
 }
 
 /// How the backup stands, in one line for Settings.

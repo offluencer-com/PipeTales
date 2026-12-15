@@ -247,6 +247,12 @@ impl TextLayout {
             if spans.is_empty() {
                 job.append(text, indent, fmt(size, theme::t().text));
             } else {
+                // how wide a tiny star really is in this font (egui does not
+                // let a glyph be thinner than about a pixel or two)
+                let tiny = |stars: &str| {
+                    let g = self.ctx.fonts_mut(|f| f.layout_no_wrap(stars.into(), FontId::proportional(1.0), Color32::TRANSPARENT));
+                    g.pos_from_cursor(CCursor::new(stars.len())).min.x / stars.len() as f32
+                };
                 // character → byte positions, to cut the text into pieces
                 let bytes: Vec<usize> = text.char_indices().map(|(b, _)| b).chain([text.len()]).collect();
                 for (n, sp) in spans.iter().enumerate() {
@@ -260,9 +266,19 @@ impl TextLayout {
                     f.line_height = Some((size * spacing).round());
                     f.italics = sp.italic && !sp.mark;
                     if hidden {
-                        // egui gives each glyph at least 2 px: take it back,
-                        // so hidden stars leave no gap
-                        f.extra_letter_spacing = -2.0;
+                        // take the tiny stars' width back: no gap at all
+                        f.extra_letter_spacing = -tiny(piece);
+                    }
+                    // a slanted word leans into the space after it: the
+                    // closing stars give it a little room back
+                    // (and a bold one is drawn a hair to the right: one pixel)
+                    if n > 0 && sp.mark && !spans[n - 1].mark {
+                        let word = spans[n - 1];
+                        if word.italic {
+                            f.extra_letter_spacing += (size * 0.08).round();
+                        } else if word.bold {
+                            f.extra_letter_spacing += 1.0;
+                        }
                     }
                     job.append(piece, if n == 0 { indent } else { 0.0 }, f);
                 }
@@ -1034,4 +1050,45 @@ pub fn hit_test(placed: &[Placed], pos: Pos2) -> Option<Pos> {
         None => 0,
     };
     Some(Pos::new(p.line, col))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stats::Config;
+
+    fn layout(font: &str) -> (TextLayout, egui::FullOutput) {
+        let ctx = egui::Context::default();
+        crate::settings::apply_fonts(&ctx, &Config { typeface: font.into(), ..Config::default() });
+        let out = ctx.run_ui(Default::default(), |_| {});
+        let l = TextLayout { ctx, width: 2000.0, font_size: 20.0, spacing: 1.5, indent: false, fields: false, center: false, view_height: 600.0 };
+        (l, out)
+    }
+
+    /// The gap before and after an emphasised word, in pixels.
+    fn gaps(l: &TextLayout, text: &str, word: (usize, usize), shown: bool) -> (f32, f32) {
+        let g = l.galley_shown(text, shown);
+        let x = |c: usize| g.pos_from_cursor(TextLayout::cc(c)).min.x;
+        // "je" ends at 8; the word's letters are [word.0, word.1); "i" follows a space
+        let after = text.chars().position(|c| c == 'i').map(|_| text.rfind(" i ").unwrap() + 1).unwrap();
+        let after = text[..after].chars().count();
+        (x(word.0) - x(8), x(after) - x(word.1))
+    }
+
+    #[test]
+    fn hidden_stars_leave_a_normal_space_around_the_word() {
+        for f in crate::settings::FONTS.iter() {
+            let (l, mut out) = layout(f.name);
+            let (before, after) = gaps(&l, "Rekao je tiho i otišao", (9, 13), false);
+            for text in ["Rekao je *tiho* i otišao", "Rekao je **tiho** i otišao", "Rekao je ***tiho*** i otišao"] {
+                let n = text[9..].chars().take_while(|c| *c == '*').count();
+                let word = (9 + n, 13 + n);
+                let (b, a) = gaps(&l, text, word, false);
+                assert!((b - before).abs() <= 1.0, "{}: {text}: before {b} vs {before}", f.name);
+                // (±1 px: egui puts letters on whole pixels)
+                assert!(a >= after - 1.0 && a <= after + l.font_size * 0.3, "{}: {text}: after {a} vs {after}", f.name);
+            }
+            out.textures_delta.clear();
+        }
+    }
 }

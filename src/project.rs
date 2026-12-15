@@ -651,6 +651,27 @@ pub fn is_image_file(path: &Path) -> bool {
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp")
 }
 
+/// The book a folder chosen in the system's window belongs to: the folder
+/// itself, or a book above it (someone picked `chapters` or a chapter). An
+/// empty folder is a new book. Any other folder is refused, so a wrong click
+/// (Documents, Desktop) never fills it with book folders.
+pub fn book_for_folder(folder: &Path) -> Result<PathBuf, String> {
+    let is_book = |d: &Path| d.join(BOOK_FILE).is_file() || d.join(CHAPTERS).is_dir();
+    for d in folder.ancestors().take(4) {
+        if is_book(d) {
+            return Ok(d.to_path_buf());
+        }
+    }
+    match fs::read_dir(folder).map(|mut d| d.next().is_none()) {
+        Ok(true) => Ok(folder.to_path_buf()),
+        Ok(false) => Err(format!(
+            "{} is not a book: choose the book's folder (it has a chapters folder), or an empty folder for a new book",
+            folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| folder.display().to_string())
+        )),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 #[cfg(test)]
 pub mod tests_support {
     use super::*;
@@ -671,6 +692,24 @@ mod tests {
 
     fn names(dir: &Path) -> Vec<String> {
         list_dir(dir, false).into_iter().map(|e| e.display_name()).collect()
+    }
+
+    #[test]
+    fn a_chosen_folder_must_be_a_book_or_empty() {
+        let root = temp_dir("choose");
+        let book = root.join("Metanoja");
+        Book::open(&book).unwrap();
+        fs::create_dir_all(book.join("chapters/Polazak")).unwrap();
+        assert_eq!(book_for_folder(&book), Ok(book.clone()));
+        assert_eq!(book_for_folder(&book.join("chapters/Polazak")), Ok(book.clone()), "inside a book");
+        let empty = root.join("Nova");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(book_for_folder(&empty), Ok(empty.clone()), "a new book");
+        let docs = root.join("Documents");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("racun.pdf"), "x").unwrap();
+        assert!(book_for_folder(&docs).unwrap_err().contains("Documents is not a book"));
+        assert!(!docs.join("chapters").exists(), "nothing was made there");
     }
 
     #[test]

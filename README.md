@@ -30,7 +30,9 @@ vwriter                        # last book (first run: ~/Documents/Vwriter/My Bo
 vwriter ~/Documents/MyNovel    # open or create a book in this folder
 ```
 
-`Space o` opens or creates another book (type its folder path).
+`Space o` (or the book menu › Open another book) opens the system's folder window:
+choose the book's folder, or an empty folder for a new book. A folder that is neither
+is refused, so a wrong click never fills it with book folders.
 
 **Finding things.** Three ways, all showing the same names and shortcuts:
 

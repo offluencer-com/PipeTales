@@ -1,6 +1,6 @@
-# pipeTales
+# PipeTales
 
-<img src="assets/icon.png" width="96" align="right" alt="pipeTales icon: a churchwarden pipe">
+<img src="assets/icon.png" width="96" align="right" alt="PipeTales icon: a pipe on dark brown">
 
 A minimal, fast app for writing novels, with Vim keys. Runs on Linux and Windows.
 
@@ -26,7 +26,7 @@ Grab the latest build from [Releases](https://github.com/offluencer-com/vwriter/
   `~/.local/bin`); copy `assets/icon.png` to
   `~/.local/share/icons/hicolor/256x256/apps/pipetales.png` for its icon.
 
-**Coming from Vwriter?** pipeTales is the same app with its final name. Vwriter 0.4
+**Coming from Vwriter?** PipeTales is the same app with its final name. Vwriter 0.4
 and later find it with their **update** button (the releases still carry the old
 file names for them). Your settings are copied once from the `vwriter` settings
 folder, and your books need no change: the hidden `.vwriter` folder inside a book
@@ -35,7 +35,7 @@ keeps its name.
 ## Usage
 
 ```sh
-pipetales                        # last book (first run: ~/Documents/pipeTales/My Book)
+pipetales                        # last book (first run: ~/Documents/PipeTales/My Book)
 pipetales ~/Documents/MyNovel    # open or create a book in this folder
 ```
 
@@ -56,8 +56,8 @@ is refused, so a wrong click never fills it with book folders.
 
 Under the side tree there are two buttons:
 
-- **update**: checks GitHub for a newer pipeTales. If there is one, the button turns
-  into *install vX.Y.Z*; click it again and pipeTales downloads the new version,
+- **update**: checks GitHub for a newer PipeTales. If there is one, the button turns
+  into *install vX.Y.Z*; click it again and PipeTales downloads the new version,
   replaces itself and restarts. Nothing is checked unless you click it.
 - **settings**: the Settings page (see below).
 
@@ -152,7 +152,7 @@ you reach it.
 
 Your text is protected in two ways, without you doing anything.
 
-**History.** pipeTales keeps earlier versions of every file: when you stop writing
+**History.** PipeTales keeps earlier versions of every file: when you stop writing
 for 2 minutes, when you open another file and when you close the app. `Space h`
 shows the history of the open file: every version with its time and word count on
 the left, its text on the right. `j`/`k` choose a version, `Enter` (or the
@@ -167,7 +167,7 @@ The history lives in the book (`.vwriter/history`), so it travels with the book.
 
 **Backup.** Choose a backup folder once (press `Space b`, or Settings › Backup &
 Sync › **Choose…**: your system's folder window opens): a USB disk, or the folder of Proton Drive, Dropbox or Google Drive, so the
-backup also goes to the cloud. pipeTales then copies the book there every time you
+backup also goes to the cloud. PipeTales then copies the book there every time you
 close it, and whenever you press `Space b` or click the small sign left of the word
 counter. Only changed files are copied. Nothing in the backup is ever deleted: a
 file you removed from the book moves to `.vwriter/removed` inside the backup.
@@ -352,18 +352,18 @@ a picture line you see and edit its text; otherwise you see the picture.
 
 ## PDF / LaTeX
 
-Nothing to install. If your computer already has LaTeX (TeX Live, MiKTeX), pipeTales
-uses it: pdflatex first, then lualatex, then xelatex. If it has none, pipeTales uses
+Nothing to install. If your computer already has LaTeX (TeX Live, MiKTeX), PipeTales
+uses it: pdflatex first, then lualatex, then xelatex. If it has none, PipeTales uses
 its own LaTeX, [Tectonic](https://tectonic-typesetting.github.io): on the first PDF it
 downloads Tectonic once (about 15 MB) and the LaTeX packages the book needs. This
 first build needs internet and takes a few minutes; after that it works offline.
-Tectonic is kept in the pipeTales settings folder.
+Tectonic is kept in the PipeTales settings folder.
 
 If you prefer a full LaTeX on Arch Linux: `texlive-basic texlive-latexextra
 texlive-pictures texlive-fontsextra` (plus `texlive-binextra` for latexmk).
 
 The PDF design lives in `<book>/.vwriter/template.tex`, created on the first build.
-Change it freely: pipeTales only fills in the title, author, date and text at the
+Change it freely: PipeTales only fills in the title, author, date and text at the
 marked placeholders.
 
 ## Settings
@@ -435,6 +435,7 @@ hand: Actions → build → Run workflow.
 
 ## License
 
-MIT. The icon (`assets/icon.svg`) is part of the app, under the same license.
+MIT. The pipe in the icon is *smoking-pipe* from [Material Design Icons](https://pictogrammers.com/library/mdi/)
+(Apache License 2.0); the name under it is set in MedievalSharp (SIL Open Font License).
 The bundled fonts are under the SIL Open Font License
 (`assets/fonts/OFL.txt`, copyright notices in `assets/fonts/COPYRIGHTS.txt`).

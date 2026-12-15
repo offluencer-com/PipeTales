@@ -242,7 +242,7 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Where new books go when none was opened before:
-/// `Documents/pipeTales/My Book` in your home folder.
+/// `Documents/PipeTales/My Book` in your home folder.
 pub fn default_book_dir() -> PathBuf {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
@@ -288,7 +288,7 @@ impl Config {
     pub fn to_text(&self) -> String {
         let p = |p: &Option<PathBuf>| p.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
         format!(
-            "# pipeTales settings (also changed from the Settings button in the tree)\nbook = {}\nfile = {}\nline = {}\n\
+            "# PipeTales settings (also changed from the Settings button in the tree)\nbook = {}\nfile = {}\nline = {}\n\
              col = {}\ngoal = {}\n# vim or standard (like Word)\ntyping = {}\n# left, center or justify (both edges straight, like a book)\nalign = {}\ntheme = {}\ntypeface = {}\nfont_size = {}\nline_spacing = {}\nwidth = {}\n\
              # font = /path/to/font.ttf  (empty = the typeface above)\nfont = {}\n\
              # this computer's name (shown in the history of a scene)\ndevice = {}\n\

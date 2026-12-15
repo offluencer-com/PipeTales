@@ -1,8 +1,11 @@
-//! The app's icon: a churchwarden pipe on dark green and wood brown (`assets/icon.svg`).
-//! The window gets it from raw pixels made once from that drawing
-//! (`magick assets/icon.png -resize 128x128 rgba:assets/icon-128.rgba`),
-//! so no picture decoder is needed. The Windows program file gets
-//! `assets/icon.ico` (see `build.rs`).
+//! The app's icon: the "smoking pipe" of Material Design Icons (Apache 2.0,
+//! pictogrammers.com), beige on dark brown. `assets/icon.svg` has the name
+//! under it (MedievalSharp, OFL, as outlines) for big sizes: the desktop, the
+//! launcher, the Windows program file (`assets/icon.ico`, see `build.rs`).
+//! `assets/icon-small.svg` is the pipe alone, for small sizes: the window
+//! and the task bar get it from raw pixels made once from that drawing
+//! (`rsvg-convert -w 128 assets/icon-small.svg | magick - rgba:assets/icon-128.rgba`),
+//! so no picture decoder is needed.
 
 use eframe::egui::IconData;
 

@@ -308,7 +308,7 @@ impl Keymap {
     }
 
     pub fn to_text(&self) -> String {
-        let mut out = String::from("# pipeTales shortcuts that differ from the defaults (also changed in Settings › Keys)\n");
+        let mut out = String::from("# PipeTales shortcuts that differ from the defaults (also changed in Settings › Keys)\n");
         for (cmd, list) in &self.keys {
             let i = info(*cmd);
             if *list != defaults(i) {

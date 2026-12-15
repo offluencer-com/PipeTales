@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=pipeTales
+Name=PipeTales
 Comment=Minimal writing app for novels, with Vim keys
 Exec=pipetales %f
 Icon=pipetales

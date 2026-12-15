@@ -1,4 +1,4 @@
-//! pipeTales: a minimal, fast writing app with Vim keys.
+//! PipeTales: a minimal, fast writing app with Vim keys.
 //!
 //! The code is split into small parts:
 //! - `backup`  copy of the book in a backup folder
@@ -66,15 +66,15 @@ mod zip;
 use std::path::PathBuf;
 
 /// The app's name, as people see it. The only place it is written.
-pub const NAME: &str = "pipeTales";
+pub const NAME: &str = "PipeTales";
 /// The same, for file and folder names (the program, the settings folder).
 pub const ID: &str = "pipetales";
 
-const HELP: &str = "pipeTales — a minimal writing app
+const HELP: &str = "PipeTales — a minimal writing app
 
 usage: pipetales [book-folder]
 
-Without an argument it opens the last book (or Documents/pipeTales/My Book).
+Without an argument it opens the last book (or Documents/PipeTales/My Book).
 Space e  tree   ·   Space l  PDF   ·   Space l v  view PDF   ·   Space g  daily goal
 ";
 

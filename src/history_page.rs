@@ -12,13 +12,12 @@ use eframe::egui::{Align2, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
 use crate::history::{self, History, Version};
 use crate::project;
 use crate::view::theme;
-use crate::vim::{Action, Key, KeyPress};
+use crate::vim::{Key, KeyPress};
 
 pub enum HistoryEvent {
     Close,
     Restore(Version),
     Message(String),
-    Action(Action),
 }
 
 pub struct HistoryView {
@@ -104,9 +103,6 @@ impl HistoryView {
             let seq = format!("{}{c}", self.pending);
             self.pending.clear();
             return match seq.as_str() {
-                " h" => vec![HistoryEvent::Close],
-                " e" => vec![HistoryEvent::Action(Action::ToggleTree)],
-                " b" => vec![HistoryEvent::Action(Action::Backup)],
                 "gg" => {
                     self.select(0);
                     Vec::new()
@@ -115,7 +111,7 @@ impl HistoryView {
             };
         }
         match c {
-            ' ' | 'g' => self.pending = c.to_string(),
+            'g' => self.pending = c.to_string(),
             'q' => return vec![HistoryEvent::Close],
             'j' => self.select(self.selected + 1),
             'k' => self.select(self.selected.saturating_sub(1)),
@@ -126,6 +122,11 @@ impl HistoryView {
             _ => {}
         }
         Vec::new()
+    }
+
+    /// True when Space would start a shortcut (nothing half typed).
+    pub fn is_idle(&self) -> bool {
+        self.pending.is_empty()
     }
 
     fn scroll_then_nothing(&mut self, dy: f32) -> Vec<HistoryEvent> {

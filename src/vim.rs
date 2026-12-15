@@ -74,6 +74,11 @@ pub enum Action {
     Map,
     /// Space h: earlier versions of the open file.
     History,
+    /// Space s: the Settings page.
+    Settings,
+    /// Ctrl+H / Ctrl+L: keys go to the tree / the text.
+    FocusTree,
+    FocusText,
     /// Space b: copy the book into the backup folder now.
     Backup,
     /// Copy this text to the system clipboard.
@@ -186,7 +191,6 @@ enum Cmd {
     Operate(Op, Target),
     Simple(char),
     Replace(char),
-    Leader(String),
     Nothing,
 }
 
@@ -262,14 +266,9 @@ fn parse_motion(c: char, rest: &[char]) -> MotionParse {
 }
 
 fn parse(keys: &[char]) -> Parse {
-    // Leader (Space) commands
+    // (Space shortcuts are caught by the app before the editor sees them)
     if keys.first() == Some(&' ') {
-        let rest: String = keys[1..].iter().collect();
-        return match rest.as_str() {
-            "" | "l" => Parse::Incomplete,
-            "e" | "ll" | "lv" | "w" | "q" | "g" | "o" | "p" | "m" | "h" | "b" => Parse::Done(None, Cmd::Leader(rest)),
-            _ => Parse::Invalid,
-        };
+        return Parse::Invalid;
     }
     let (count1, n) = read_count(keys);
     let mut i = n;
@@ -562,17 +561,10 @@ impl Vim {
         (self.mode == Mode::Command).then(|| format!("{}{}", self.cmd_prefix, self.cmdline))
     }
 
-    /// True while waiting to see if `Space l` becomes `Space l v`.
-    pub fn waiting_after_leader_l(&self) -> bool {
-        self.pending == [' ', 'l']
-    }
-
-    /// Called when the wait above has timed out: `Space l` alone compiles.
-    pub fn leader_timeout(&mut self, actions: &mut Vec<Action>) {
-        if self.waiting_after_leader_l() {
-            self.pending.clear();
-            actions.push(Action::Compile);
-        }
+    /// True when a key now starts a new command (Normal mode, nothing
+    /// half typed): then Space is the start of a shortcut.
+    pub fn is_idle(&self) -> bool {
+        self.mode == Mode::Normal && self.pending.is_empty()
     }
 
     /// The selected text range in Visual modes: `(start, end)` inclusive,
@@ -822,21 +814,6 @@ impl Vim {
         let mut is_change = false;
         match cmd {
             Cmd::Nothing => {}
-            Cmd::Leader(s) => {
-                actions.push(match s.as_str() {
-                    "e" => Action::ToggleTree,
-                    "ll" => Action::Compile,
-                    "lv" => Action::ViewPdf,
-                    "w" => Action::Save,
-                    "q" => Action::Quit,
-                    "g" => Action::EditGoal,
-                    "p" => Action::PlotBoard,
-                    "m" => Action::Map,
-                    "h" => Action::History,
-                    "b" => Action::Backup,
-                    _ => Action::OpenBook,
-                });
-            }
             Cmd::Move(m) => {
                 if let Some((p, _)) = self.motion(buf, rows, m, n, false) {
                     buf.cursor = buf.clamp(p, false);

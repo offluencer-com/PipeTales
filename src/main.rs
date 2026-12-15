@@ -10,7 +10,9 @@
 //! - `view`    drawing the text (typewriter scrolling, pictures)
 //! - `tree`    the side tree (nvim-tree keys)
 //! - `input`   one-line text field (names, goal)
-//! - `settings` theme, fonts, sizes (the settings panel)
+//! - `keys`    every command with its shortcuts (Space and Ctrl keys)
+//! - `settings` theme, fonts, sizes, device name, backup folder (the values)
+//! - `settings_page` the Settings page (Page, Backup & Sync, Keys)
 //! - `update`  the update button (new version from GitHub)
 //! - `net`     downloads (through the curl program)
 //! - `history` earlier versions of every file (scene history)
@@ -37,7 +39,9 @@ mod plot;
 mod project;
 #[cfg(debug_assertions)]
 mod script;
+mod keys;
 mod settings;
+mod settings_page;
 mod stats;
 mod tree;
 mod update;

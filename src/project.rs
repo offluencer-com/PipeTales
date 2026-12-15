@@ -344,7 +344,8 @@ fn read_order(dir: &Path) -> Vec<String> {
 fn write_order(dir: &Path, names: &[String]) -> io::Result<()> {
     let mut text = names.join("\n");
     text.push('\n');
-    fs::write(dir.join(ORDER_FILE), text)
+    // atomic: the order decides the book, it must never be half written
+    crate::stats::write_atomic(&dir.join(ORDER_FILE), text.as_bytes())
 }
 
 fn is_text_file(name: &str) -> bool {

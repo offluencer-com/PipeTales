@@ -110,8 +110,8 @@ thousands of versions takes a few MB). Old versions are thinned out: every versi
 of the last 2 days, then one per day for 30 days, then one per week, kept forever.
 The history lives in the book (`.vwriter/history`), so it travels with the book.
 
-**Backup.** Choose a backup folder once (in Settings, or press `Space b` and type
-it): a USB disk, or the folder of Proton Drive, Dropbox or Google Drive, so the
+**Backup.** Choose a backup folder once (press `Space b`, or Settings › Backup &
+Sync › **Choose…**: your system's folder window opens): a USB disk, or the folder of Proton Drive, Dropbox or Google Drive, so the
 backup also goes to the cloud. Vwriter then copies the book there every time you
 close it, and whenever you press `Space b` or click the small sign left of the word
 counter. Only changed files are copied. Nothing in the backup is ever deleted: a
@@ -124,7 +124,8 @@ backup was made.
 ## Keys
 
 The leader key is `Space`, as in Neovim. Every leader shortcut also has a Ctrl
-version, for when Space is not convenient.
+version, for when Space is not convenient. These are the defaults: every one of them
+can be changed in Settings › Keys.
 
 | key | Ctrl | action |
 |---|---|---|
@@ -140,7 +141,7 @@ version, for when Space is not convenient.
 | `Space h` | `Ctrl+Shift+H` | history of the open file (older versions) |
 | `Space b` | `Ctrl+Shift+S` | back up the book now |
 | | `Ctrl+H` / `Ctrl+L` | focus the tree / the text |
-| `S` in the tree | `Ctrl+,` | settings |
+| `Space s`, `S` in the tree | `Ctrl+,` | settings |
 | `U` in the tree | | update |
 
 When the tree is open but you are typing in the text, `Space e` moves to the tree;
@@ -269,9 +270,14 @@ marked placeholders.
 
 ## Settings
 
-Click **settings** under the tree (or press `S` in the tree, or `Ctrl+,`). Move with
-`j`/`k`, change with `h`/`l` (or click the arrows), `r` resets a row to its default,
-`Esc` closes. Every change shows at once and is saved.
+Click **settings** under the tree (or press `Space s`, `S` in the tree, or `Ctrl+,`).
+Settings is a page with three parts, chosen by clicking their names or with `Tab`
+(or `1` `2` `3`). Everything works with the mouse; with keys, `j`/`k` choose a row,
+`h`/`l` change it, `Enter` opens or presses it, `r` puts it back to its default and
+`Esc` (or the ← arrow) goes back to your text. Every change shows at once and is
+saved. Space shortcuts (`Space e`, `Space s`…) work here as everywhere.
+
+**Page**, how your text looks, with a preview of your own text:
 
 - **Theme:** Dark (default), Wood (dark brown), Forest (dark green), Paper (soft
   warm white with dark text, easy on the eyes).
@@ -280,10 +286,23 @@ Click **settings** under the tree (or press `S` in the tree, or `Ctrl+,`). Move 
   IBM Plex Mono. Only the chosen font is loaded, so they cost no speed or memory.
 - **Font size** (default 21), **line spacing** (default 1.55), **text width**
   (default 680).
-- **Device name:** this computer's name (the host name at first). It shows in the
-  history when you write the same book on more than one computer. `Enter` to type.
-- **Backup folder:** where the book is backed up (see *History and backup*). `Enter`
-  to type the folder, `r` turns the backup off.
+
+**Backup & Sync:**
+
+- **Backup folder:** where the book is backed up (see *History and backup*).
+  **Choose…** opens your system's folder window; click the field to type the path
+  instead; `x` turns the backup off.
+- **Back up now**, and when the last backup was made.
+- **Device name:** this computer's name (the host name at first), typed right in its
+  field. It shows in the history when you write the same book on more than one
+  computer.
+
+**Keys:** every command with its shortcuts. `Enter` (or a click) on a command, then
+press the new shortcut: `Space` and one to three letters followed by `Enter`, or
+`Ctrl` (+ `Shift`) with a key. If another command had that shortcut, it gives it up
+(the message says which). `r` gives a command its default shortcuts back, `x`
+removes them. Keys used for writing (`Ctrl+C`, `Ctrl+V`, `Ctrl+Z`…) cannot be taken.
+Your shortcuts are kept in `keys.txt` next to the settings file.
 
 Everything is stored in `~/.config/vwriter/config.txt` (Windows:
 `%APPDATA%\vwriter\config.txt`), which also holds the daily `goal` and `font`: a path

@@ -168,17 +168,9 @@ impl Tree {
         self.prompt.is_some()
     }
 
-    /// True while waiting to see if `Space l` becomes `Space l v`.
-    pub fn waiting_after_leader_l(&self) -> bool {
-        self.pending == " l"
-    }
-
-    pub fn leader_timeout(&mut self) -> Option<TreeEvent> {
-        if self.waiting_after_leader_l() {
-            self.pending.clear();
-            return Some(TreeEvent::Action(Action::Compile));
-        }
-        None
+    /// True when Space would start a shortcut (no name typed, nothing half typed).
+    pub fn is_idle(&self) -> bool {
+        self.prompt.is_none() && self.pending.is_empty()
     }
 
     pub fn paste_text(&mut self, s: &str) {
@@ -233,32 +225,18 @@ impl Tree {
             _ => return ev,
         };
 
-        // Space (leader) commands and gg
+        // gg (Space shortcuts are caught by the app)
         if !self.pending.is_empty() {
-            let seq = format!("{}{c}", self.pending);
-            self.pending.clear();
-            match seq.as_str() {
-                " e" => ev.push(TreeEvent::Action(Action::ToggleTree)),
-                " l" => self.pending = seq,
-                " ll" => ev.push(TreeEvent::Action(Action::Compile)),
-                " lv" => ev.push(TreeEvent::Action(Action::ViewPdf)),
-                " g" => ev.push(TreeEvent::Action(Action::EditGoal)),
-                " o" => ev.push(TreeEvent::Action(Action::OpenBook)),
-                " p" => ev.push(TreeEvent::Action(Action::PlotBoard)),
-                " m" => ev.push(TreeEvent::Action(Action::Map)),
-                " h" => ev.push(TreeEvent::Action(Action::History)),
-                " b" => ev.push(TreeEvent::Action(Action::Backup)),
-                " q" => ev.push(TreeEvent::Action(Action::Quit)),
-                "gg" => self.selected = 0,
-                _ if seq.starts_with(" l") => ev.push(TreeEvent::Action(Action::Compile)),
-                _ => {}
+            if format!("{}{c}", self.pending) == "gg" {
+                self.selected = 0;
             }
+            self.pending.clear();
             return ev;
         }
 
         let sel = self.items.get(self.selected).map(|i| i.entry.clone());
         match c {
-            ' ' | 'g' => self.pending = c.to_string(),
+            'g' => self.pending = c.to_string(),
             'j' => self.selected = (self.selected + 1).min(self.items.len().saturating_sub(1)),
             'k' => self.selected = self.selected.saturating_sub(1),
             'G' => self.selected = self.items.len().saturating_sub(1),

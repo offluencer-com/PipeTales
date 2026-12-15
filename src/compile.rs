@@ -252,14 +252,14 @@ pub fn full_document(book: &Book) -> String {
     let template = match fs::read_to_string(&path) {
         Ok(t) if t.contains("%%BODY%%") => match upgrade_font_block(&t) {
             Some(new) => {
-                let _ = fs::write(&path, &new);
+                let _ = crate::stats::write_atomic(&path, new.as_bytes());
                 new
             }
             None => t,
         },
         _ => {
             let _ = fs::create_dir_all(path.parent().unwrap_or(&book.root));
-            let _ = fs::write(&path, DEFAULT_TEMPLATE);
+            let _ = crate::stats::write_atomic(&path, DEFAULT_TEMPLATE.as_bytes());
             DEFAULT_TEMPLATE.to_string()
         }
     };

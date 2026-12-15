@@ -21,7 +21,9 @@ use crate::input::{InputResult, LineInput};
 use crate::map::{MapEvent, MapView};
 use crate::plot::{Board, BoardEvent};
 use crate::project::{self, Book, FileKind};
-use crate::settings::{self, Change, Settings};
+use crate::keys::{Cmd, Keymap, LeaderMatch};
+use crate::settings;
+use crate::settings_page::{Section, SettingsEvent, SettingsPage};
 use crate::stats::{self, Config, Daily, count_words};
 use crate::tree::{Tree, TreeEvent};
 use crate::update::{self, Updater};
@@ -36,6 +38,8 @@ const LEADER_WAIT: Duration = Duration::from_millis(650);
 const FOOTER_H: f32 = 44.0;
 /// A new version of the open file is kept after this long without typing.
 const VERSION_AFTER: Duration = Duration::from_secs(120);
+/// The longest the window waits for the backup when it closes.
+const BACKUP_ON_EXIT_WAIT: Duration = Duration::from_secs(20);
 
 /// What the big area right of the tree shows.
 enum Page {
@@ -43,6 +47,7 @@ enum Page {
     Plot(Board),
     Map(MapView),
     History(HistoryView),
+    Settings(SettingsPage),
 }
 
 /// A backup running in the background.
@@ -84,8 +89,14 @@ pub struct App {
     placed: Vec<Placed>,
     counter_rect: Rect,
     tree_rect: Rect,
-    /// The settings panel, when it is open (it takes the place of the tree).
-    settings: Option<Settings>,
+    /// The shortcuts (defaults + your changes).
+    keys: Keymap,
+    /// Space was pressed: the letters typed after it, while a shortcut is
+    /// being typed.
+    leader: Option<String>,
+    /// The system's folder window is open (for the backup folder): its
+    /// answer, and when it opened.
+    folder_rx: Option<(Receiver<Option<PathBuf>>, Instant)>,
     updater: Updater,
     update_rect: Rect,
     settings_rect: Rect,
@@ -199,7 +210,9 @@ impl App {
             placed: Vec::new(),
             counter_rect: Rect::NOTHING,
             tree_rect: Rect::NOTHING,
-            settings: None,
+            keys: Keymap::load(),
+            leader: None,
+            folder_rx: None,
             updater: Updater::new(),
             update_rect: Rect::NOTHING,
             settings_rect: Rect::NOTHING,
@@ -379,7 +392,6 @@ impl App {
                 }
                 BoardEvent::Reordered => self.tree.refresh(&self.book),
                 BoardEvent::Message(m) => self.say(m),
-                BoardEvent::Action(a) => self.run_action(a, ctx),
             }
         }
     }
@@ -399,7 +411,6 @@ impl App {
                 MapEvent::Close => self.page = Page::Text,
                 MapEvent::Changed => self.tree.refresh(&self.book),
                 MapEvent::Message(m) => self.say(m),
-                MapEvent::Action(a) => self.run_action(a, ctx),
             }
         }
     }
@@ -650,40 +661,26 @@ impl App {
 
     /// Ctrl shortcuts that work everywhere (also for people without Vim habits).
     fn ctrl_shortcut(&mut self, key: egui::Key, shift: bool, ctx: &egui::Context) -> bool {
-        use egui::Key as K;
-        let action = match key {
-            K::E => Action::ToggleTree,
-            K::P if shift => Action::ViewPdf,
-            K::P => Action::Compile,
-            K::S if shift => Action::Backup,
-            K::S => Action::Save,
-            K::G => Action::EditGoal,
-            K::O => Action::OpenBook,
-            K::B if shift => Action::PlotBoard,
-            K::M if shift => Action::Map,
-            K::Q => Action::Quit,
-            K::H if shift => Action::History,
-            K::H => {
-                self.tree.open = true;
-                self.tree.focused = true;
-                return true;
+        // pressing a new shortcut in Settings › Keys
+        if let Page::Settings(page) = &mut self.page
+            && page.capturing()
+        {
+            let events = page.capture_ctrl(key, shift, &mut self.keys);
+            self.settings_events(events, ctx);
+            return true;
+        }
+        if key == egui::Key::A && self.editor_has_keys() && self.file.is_some() {
+            self.vim.select_all(&mut self.buf);
+            return true;
+        }
+        match self.keys.ctrl(key, shift) {
+            Some(cmd) => {
+                self.leader = None;
+                self.run_action(cmd.action(), ctx);
+                true
             }
-            K::L => {
-                self.tree.focused = false;
-                return true;
-            }
-            K::A if self.editor_has_keys() && self.file.is_some() => {
-                self.vim.select_all(&mut self.buf);
-                return true;
-            }
-            K::Comma => {
-                self.toggle_settings();
-                return true;
-            }
-            _ => return false,
-        };
-        self.run_action(action, ctx);
-        true
+            None => false,
+        }
     }
 
     fn on_key(&mut self, k: KeyPress, ctx: &egui::Context, layout: &mut TextLayout) {
@@ -713,13 +710,18 @@ impl App {
             }
             return;
         }
+        // Space shortcuts: caught here, the same everywhere
+        if self.leader.is_some() {
+            return self.leader_key(k, ctx);
+        }
+        if k == KeyPress::ch(' ') && self.space_starts_shortcut() {
+            self.leader = Some(String::new());
+            self.leader_since = Some(Instant::now());
+            return;
+        }
         if self.tree.open && self.tree.focused {
-            if let Some(panel) = self.settings.as_mut() {
-                let change = panel.handle_key(k, &mut self.config);
-                return self.settings_changed(change, ctx);
-            }
             if !self.tree.prompting() && k == KeyPress::ch('S') {
-                return self.toggle_settings();
+                return self.run_action(Action::Settings, ctx);
             }
             if !self.tree.prompting() && k == KeyPress::ch('U') {
                 return self.updater.press(ctx);
@@ -740,7 +742,11 @@ impl App {
             }
             Page::History(view) => {
                 let events = view.handle_key(k);
-                return self.history_events(events, ctx);
+                return self.history_events(events);
+            }
+            Page::Settings(page) => {
+                let events = page.handle_key(k, &mut self.config, &mut self.keys);
+                return self.settings_events(events, ctx);
             }
             Page::Text => {}
         }
@@ -756,31 +762,144 @@ impl App {
         }
     }
 
-    /// Opens or closes the settings panel (in the place of the tree).
-    fn toggle_settings(&mut self) {
-        if self.settings.take().is_none() {
-            self.settings = Some(Settings::new());
-            self.tree.open = true;
-            self.tree.focused = true;
+    /// True when Space now starts a shortcut: nothing is being typed and
+    /// nothing is half done (in the text: Vim Normal mode).
+    fn space_starts_shortcut(&self) -> bool {
+        if self.goal_input.is_some() || self.book_input.is_some() {
+            return false;
+        }
+        if self.tree.open && self.tree.focused {
+            return self.tree.is_idle();
+        }
+        match &self.page {
+            Page::Plot(b) => b.is_idle(),
+            Page::Map(m) => m.is_idle(),
+            Page::History(h) => h.is_idle(),
+            Page::Settings(p) => p.is_idle(),
+            Page::Text => self.file.is_none() || self.vim.is_idle(),
         }
     }
 
-    fn settings_changed(&mut self, change: Change, ctx: &egui::Context) {
-        match change {
-            Change::Nothing => {}
-            Change::Close => self.settings = None,
-            Change::Message(m) => self.say(m),
-            Change::Saved { fonts, theme } => {
-                if fonts {
-                    settings::apply_fonts(ctx, &self.config);
+    /// A key after Space.
+    fn leader_key(&mut self, k: KeyPress, ctx: &egui::Context) {
+        let Some(mut typed) = self.leader.take() else { return };
+        let c = match k.key {
+            Key::Char(c) if !k.ctrl && c != ' ' => c,
+            Key::Backspace if !typed.is_empty() => {
+                typed.pop();
+                self.leader = Some(typed);
+                return;
+            }
+            _ => {
+                // Esc or anything else: no shortcut. If the letters so far
+                // were a whole one (Space l, then Enter), it runs.
+                if let LeaderMatch::Exact { cmd, .. } = self.keys.leader(&typed)
+                    && k.key == Key::Enter
+                {
+                    self.run_action(cmd.action(), ctx);
                 }
-                if theme {
-                    settings::apply_theme(ctx, &self.config);
-                }
-                if self.config.device != self.device {
-                    self.device_renamed();
+                return;
+            }
+        };
+        typed.push(c);
+        match self.keys.leader(&typed) {
+            LeaderMatch::None => self.say(format!("no shortcut {}", crate::keys::Binding::Leader(typed).label())),
+            LeaderMatch::Exact { cmd, longer: false } => self.run_action(cmd.action(), ctx),
+            LeaderMatch::Exact { longer: true, .. } | LeaderMatch::Prefix => {
+                self.leader = Some(typed);
+                self.leader_since = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Opens the Settings page, or closes it when it is open.
+    fn toggle_settings(&mut self, section: Section) {
+        if let Page::Settings(_) = self.page {
+            self.page = Page::Text;
+            return;
+        }
+        self.save();
+        self.page = Page::Settings(SettingsPage::new(section));
+        self.tree.focused = false;
+    }
+
+    fn settings_events(&mut self, events: Vec<SettingsEvent>, ctx: &egui::Context) {
+        for ev in events {
+            match ev {
+                SettingsEvent::Close => self.page = Page::Text,
+                SettingsEvent::Message(m) => self.say(m),
+                SettingsEvent::KeysChanged => {}
+                SettingsEvent::BackupNow => self.start_backup(ctx),
+                SettingsEvent::ChooseBackupFolder => self.choose_backup_folder(ctx),
+                SettingsEvent::Saved(redo) => {
+                    if redo.fonts {
+                        settings::apply_fonts(ctx, &self.config);
+                    }
+                    if redo.theme {
+                        settings::apply_theme(ctx, &self.config);
+                    }
+                    if self.config.device != self.device {
+                        self.device_renamed();
+                    }
                 }
             }
+        }
+    }
+
+    /// Opens the system's window for choosing a folder (in the background,
+    /// so the app keeps drawing). The answer comes in `poll_folder`.
+    fn choose_backup_folder(&mut self, ctx: &egui::Context) {
+        if self.folder_rx.is_some() {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if self.script.is_some() {
+            return self.say("(test: no folder window)".into());
+        }
+        let (tx, rx) = channel();
+        let ctx2 = ctx.clone();
+        let start = self.config.backup.clone().or_else(|| self.book.root.parent().map(Path::to_path_buf));
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Choose the backup folder");
+            if let Some(dir) = start {
+                dialog = dialog.set_directory(dir);
+            }
+            let _ = tx.send(dialog.pick_folder());
+            ctx2.request_repaint();
+        });
+        self.folder_rx = Some((rx, Instant::now()));
+        self.message = Some(("choose the backup folder in the window that opened…".into(), Instant::now() + Duration::from_secs(3600)));
+    }
+
+    fn poll_folder(&mut self, ctx: &egui::Context) {
+        let Some((rx, since)) = &self.folder_rx else { return };
+        let answer = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => None,
+            Ok(a) => a,
+        };
+        let quick = since.elapsed() < Duration::from_millis(400);
+        self.folder_rx = None;
+        self.message = None;
+        match answer {
+            Some(folder) => match settings::set_backup_folder(Some(folder), &mut self.config) {
+                Ok(_) => {
+                    self.backup_error = None;
+                    self.start_backup(ctx); // the first copy, right away
+                }
+                Err(e) => self.say(e),
+            },
+            // no answer at once: the window could not open, so type it
+            None if quick => {
+                if !matches!(self.page, Page::Settings(_)) {
+                    self.toggle_settings(Section::Backup);
+                }
+                if let Page::Settings(p) = &mut self.page {
+                    p.type_backup_folder(&self.config);
+                }
+                self.say("the folder window could not open: type the folder and press Enter".into());
+            }
+            None => {} // cancelled
         }
     }
 
@@ -818,12 +937,11 @@ impl App {
         self.tree.focused = false;
     }
 
-    fn history_events(&mut self, events: Vec<HistoryEvent>, ctx: &egui::Context) {
+    fn history_events(&mut self, events: Vec<HistoryEvent>) {
         for ev in events {
             match ev {
                 HistoryEvent::Close => self.page = Page::Text,
                 HistoryEvent::Message(m) => self.say(m),
-                HistoryEvent::Action(a) => self.run_action(a, ctx),
                 HistoryEvent::Restore(v) => self.restore(&v),
             }
         }
@@ -854,11 +972,8 @@ impl App {
 
     fn start_backup(&mut self, ctx: &egui::Context) {
         let Some(folder) = self.config.backup.clone() else {
-            // no folder yet: ask for one
-            self.settings = Some(Settings::edit_backup(&self.config));
-            self.tree.open = true;
-            self.tree.focused = true;
-            return self.say("choose a backup folder first (for example in Proton Drive or on a USB disk)".into());
+            // no folder yet: choose one (the first backup follows at once)
+            return self.choose_backup_folder(ctx);
         };
         if self.backup_job.is_some() {
             return self.say("the backup is already running…".into());
@@ -918,8 +1033,17 @@ impl App {
             if self.script.is_some() && std::env::var_os("VWRITER_TEST_BACKUP").is_none() {
                 return; // automatic window tests: no backup unless asked
             }
-            let result = backup::run(&self.book.root, &folder);
-            self.backup_finished(result);
+            // A missing USB disk or a stuck network drive must never keep the
+            // window from closing: wait at most a little while. What is not
+            // copied now is copied next time.
+            let root = self.book.root.clone();
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(backup::run(&root, &folder));
+            });
+            if let Ok(result) = rx.recv_timeout(BACKUP_ON_EXIT_WAIT) {
+                self.backup_finished(result);
+            }
         }
     }
 
@@ -950,15 +1074,12 @@ impl App {
                     // visible but the text has the keys: go to the tree
                     self.save();
                     self.tree.focused = true;
-                    if self.settings.is_none()
-                        && let Some(f) = self.file.clone()
-                    {
+                    if let Some(f) = self.file.clone() {
                         self.tree.reveal(&self.book, &f);
                     }
                 } else if self.tree.open {
                     self.tree.open = false;
                     self.tree.focused = false;
-                    self.settings = None;
                 } else {
                     self.save();
                     self.tree.open = true;
@@ -999,6 +1120,13 @@ impl App {
                 _ => self.open_page(false),
             },
             Action::History => self.open_history(),
+            Action::Settings => self.toggle_settings(Section::Page),
+            Action::FocusTree => {
+                self.save();
+                self.tree.open = true;
+                self.tree.focused = true;
+            }
+            Action::FocusText => self.tree.focused = false,
             Action::Backup => self.start_backup(ctx),
             Action::Yank(text) => ctx.copy_text(text),
             Action::Message(m) => self.say(m),
@@ -1053,25 +1181,21 @@ impl App {
             i.paste(text);
         } else if let Some(i) = self.book_input.as_mut() {
             i.paste(text);
-        } else if self.tree.open && self.tree.focused && let Some(panel) = self.settings.as_mut() {
-            panel.paste(text);
         } else if self.tree.open && self.tree.focused {
             self.tree.paste_text(text);
         } else if let Page::Plot(b) = &mut self.page {
             b.paste(text);
         } else if let Page::Map(m) = &mut self.page {
             m.paste(text);
+        } else if let Page::Settings(p) = &mut self.page {
+            p.paste(text);
         } else if self.file.is_some() {
             self.vim.paste_text(&mut self.buf, text);
         }
     }
 
     fn tree_width(&self, window: f32) -> f32 {
-        match (self.tree.open, self.settings.is_some()) {
-            (false, _) => 0.0,
-            (true, false) => (window * 0.28).clamp(220.0, 320.0),
-            (true, true) => (window * 0.3).clamp(290.0, 340.0),
-        }
+        if self.tree.open { (window * 0.28).clamp(220.0, 320.0) } else { 0.0 }
     }
 
     fn editor_has_keys(&self) -> bool {
@@ -1130,6 +1254,8 @@ impl App {
                     } else if pointer_in_editor && let Page::History(h) = &mut self.page {
                         let pos = ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
                         h.wheel(pos, -px.y, editor_area);
+                    } else if pointer_in_editor && let Page::Settings(p) = &mut self.page {
+                        p.scroll_by(-px.y);
                     } else if pointer_in_editor && self.file.is_some() {
                         let lh = layout.line_height();
                         let dy = match unit {
@@ -1218,12 +1344,7 @@ impl App {
             return self.updater.press(ctx);
         }
         if self.tree.open && self.settings_rect.contains(pos) {
-            return self.toggle_settings();
-        }
-        if self.tree.open && self.tree_rect.contains(pos) && self.settings.is_some() {
-            self.tree.focused = true;
-            let change = self.settings.as_mut().map(|s| s.click(pos, &mut self.config)).unwrap_or(Change::Nothing);
-            return self.settings_changed(change, ctx);
+            return self.toggle_settings(Section::Page);
         }
         if self.tree.open && self.tree_rect.contains(pos) {
             self.tree.focused = true;
@@ -1243,7 +1364,11 @@ impl App {
             }
             Page::History(h) => {
                 let events = h.click(pos, double);
-                return self.history_events(events, ctx);
+                return self.history_events(events);
+            }
+            Page::Settings(p) => {
+                let events = p.click(pos, &mut self.config, &mut self.keys);
+                return self.settings_events(events, ctx);
             }
             Page::Text => {}
         }
@@ -1283,24 +1408,17 @@ impl App {
             }
         }
 
-        let waiting = self.vim.waiting_after_leader_l() || self.tree.waiting_after_leader_l();
-        if waiting {
+        // Space l: wait a moment for a possible Space l v, then run Space l
+        if let Some(typed) = &self.leader
+            && let LeaderMatch::Exact { cmd, longer: true } = self.keys.leader(typed)
+        {
             let since = *self.leader_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= LEADER_WAIT {
-                self.leader_since = None;
-                let mut actions = Vec::new();
-                self.vim.leader_timeout(&mut actions);
-                if let Some(ev) = self.tree.leader_timeout() {
-                    self.tree_events(vec![ev], ctx);
-                }
-                for a in actions {
-                    self.run_action(a, ctx);
-                }
+                self.leader = None;
+                self.run_action(cmd.action(), ctx);
             } else {
                 ctx.request_repaint_after(LEADER_WAIT - since.elapsed());
             }
-        } else {
-            self.leader_since = None;
         }
 
         if let Some((_, until)) = &self.message {
@@ -1388,6 +1506,18 @@ impl App {
             self.placed.clear();
             self.links.clear();
             h.draw(&painter, &self.history, area, self.config.font_size, self.config.width);
+        } else if let Page::Settings(p) = &mut self.page {
+            self.placed.clear();
+            self.links.clear();
+            let line = backup_line(&self.config, &self.book.root, self.backup_job.is_some(), self.backup_error.as_deref());
+            // the preview shows your own text (the open file), else a sample
+            let own: String = if self.file.is_some() {
+                self.buf.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("![") && !l.starts_with("%%")).take(4).collect::<Vec<_>>().join("\n")
+            } else {
+                String::new()
+            };
+            let sample = "It was the kind of morning that makes promises. The snow had stopped in the night, and the road down to the river lay white and untouched.";
+            p.draw(&painter, area, &self.config, &self.keys, &line, if own.is_empty() { sample } else { &own });
         } else if self.file.is_some() {
             let selection = self.vim.selection(&self.buf);
             let mut editor = Editor {
@@ -1403,19 +1533,18 @@ impl App {
             self.links = editor.links;
         } else {
             self.placed.clear();
-            painter.text(area.center(), Align2::CENTER_CENTER, "space e", FontId::proportional(16.0), theme::t().faint);
+            // how to open the tree (with your own shortcut, if you changed it)
+            let hint = self.keys.label(Cmd::ToggleTree).to_lowercase();
+            let hint = if hint.is_empty() { "the tree has no shortcut: Settings › Keys".to_string() } else { format!("{hint}: the tree") };
+            painter.text(area.center(), Align2::CENTER_CENTER, hint, FontId::proportional(16.0), theme::t().faint);
         }
 
         if self.tree.open {
             let list = Rect::from_min_max(self.tree_rect.min, pos2(self.tree_rect.right(), self.tree_rect.bottom() - FOOTER_H));
-            if let Some(panel) = self.settings.as_mut() {
-                panel.draw(&painter, list, &self.config);
-            } else {
-                let open = self.file.clone();
-                let words = group_thousands(self.total_words());
-                let subtitle = if self.author.is_empty() { format!("{words} words") } else { format!("{} · {words} words", self.author) };
-                self.tree.draw(&painter, list, &self.book, &self.title, &subtitle, open.as_deref());
-            }
+            let open = self.file.clone();
+            let words = group_thousands(self.total_words());
+            let subtitle = if self.author.is_empty() { format!("{words} words") } else { format!("{} · {words} words", self.author) };
+            self.tree.draw(&painter, list, &self.book, &self.title, &subtitle, open.as_deref());
             self.draw_footer(&painter);
         } else {
             self.update_rect = Rect::NOTHING;
@@ -1446,10 +1575,10 @@ impl App {
             input.draw(&painter, left, 15.0);
         } else if let Some(input) = &self.book_input {
             input.draw(&painter, left, 14.0);
-        } else if let Some(input) = self.settings.as_ref().and_then(|s| s.prompt()) {
-            let r = Rect::from_min_max(pos2(left.x, left.y - 14.0), pos2(self.backup_rect.left() - 14.0, left.y + 14.0));
-            painter.rect_filled(r, 0.0, theme::t().bg);
-            input.draw_in(&painter, r, 14.0);
+        } else if let Some(typed) = &self.leader {
+            // a Space shortcut being typed
+            let shown = if typed.is_empty() { "Space …".to_string() } else { format!("{} …", crate::keys::Binding::Leader(typed.clone()).label()) };
+            painter.text(left, Align2::LEFT_CENTER, shown, FontId::proportional(14.0), theme::t().accent);
         } else if let Some((msg, _)) = &self.message {
             let galley = painter.layout_no_wrap(msg.clone(), FontId::proportional(14.0), theme::t().faint);
             let r = Align2::LEFT_CENTER.anchor_size(left, galley.size());
@@ -1473,7 +1602,7 @@ impl App {
         let available = matches!(self.updater.state, update::State::Available { .. });
         let buttons = [
             (b1, self.updater.label(), available),
-            (b2, "settings".to_string(), self.settings.is_some()),
+            (b2, "settings".to_string(), matches!(self.page, Page::Settings(_))),
         ];
         let hover = painter.ctx().input(|i| i.pointer.hover_pos());
         for (rect, label, active) in buttons {
@@ -1540,6 +1669,7 @@ impl eframe::App for App {
         self.pictures.receive(&ctx);
         self.poll_compile();
         self.poll_backup();
+        self.poll_folder(&ctx);
         self.poll_update(&ctx);
 
         let full = ui.max_rect();
@@ -1584,6 +1714,23 @@ impl eframe::App for App {
         self.keep_version();
         self.backup_on_exit();
         self.on_exit_save();
+    }
+}
+
+/// How the backup stands, in one line for Settings.
+fn backup_line(config: &stats::Config, book: &Path, running: bool, error: Option<&str>) -> String {
+    if running {
+        return "Backing up…".into();
+    }
+    if let Some(e) = error {
+        return format!("Last backup failed: {e}");
+    }
+    if config.backup.is_none() {
+        return "Choose a backup folder first".into();
+    }
+    match config.last_backup.as_ref().filter(|(_, b)| b == book) {
+        Some((t, _)) => format!("Last backup: {} · also on every close", history::when(*t, history::now())),
+        None => "Not backed up yet · it also runs on every close".into(),
     }
 }
 

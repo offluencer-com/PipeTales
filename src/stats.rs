@@ -73,7 +73,7 @@ impl Daily {
         if let Some(dir) = self.file.parent() {
             let _ = fs::create_dir_all(dir);
         }
-        let _ = fs::write(&self.file, text);
+        let _ = write_atomic(&self.file, text.as_bytes());
     }
 
     /// Words written today. Starts a new day after midnight.

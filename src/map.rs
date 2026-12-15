@@ -16,7 +16,7 @@ use crate::compile::parse_image;
 use crate::input::{InputResult, LineInput};
 use crate::project::{self, Book};
 use crate::view::{self, Pictures, theme};
-use crate::vim::{Action, Key, KeyPress};
+use crate::vim::{Key, KeyPress};
 
 const CARD_W: f32 = 250.0;
 const GAP: f32 = 18.0;
@@ -34,7 +34,6 @@ pub enum MapEvent {
     OpenPicture(PathBuf),
     Close,
     Message(String),
-    Action(Action),
     /// Files changed (a region was added).
     Changed,
 }
@@ -115,6 +114,11 @@ impl MapView {
         Ok(())
     }
 
+    /// True when Space would start a shortcut (nothing typed, nothing half typed).
+    pub fn is_idle(&self) -> bool {
+        self.prompt.is_none() && self.pending.is_empty()
+    }
+
     pub fn handle_key(&mut self, book: &Book, k: KeyPress) -> Vec<MapEvent> {
         if let Some(input) = self.prompt.as_mut() {
             return match input.handle(k) {
@@ -149,10 +153,6 @@ impl MapView {
             let seq = format!("{}{c}", self.pending);
             self.pending.clear();
             return match seq.as_str() {
-                " m" => vec![MapEvent::Close],
-                " e" => vec![MapEvent::Action(Action::ToggleTree)],
-                " p" => vec![MapEvent::Action(Action::PlotBoard)],
-                " b" => vec![MapEvent::Action(Action::Backup)],
                 "gg" => {
                     self.selected = 0;
                     Vec::new()
@@ -163,7 +163,7 @@ impl MapView {
         let n = self.regions.len();
         let cols = self.cols.max(1);
         match c {
-            ' ' | 'g' => self.pending = c.to_string(),
+            'g' => self.pending = c.to_string(),
             'q' => return vec![MapEvent::Close],
             'G' => self.selected = n,
             'j' => {

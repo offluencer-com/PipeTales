@@ -237,21 +237,19 @@ fn search_forward_backward_and_smartcase() {
 }
 
 #[test]
-fn leader_commands_become_actions() {
-    assert_eq!(run_full("", " e").2, vec![Action::ToggleTree]);
-    assert_eq!(run_full("", " ll").2, vec![Action::Compile]);
-    assert_eq!(run_full("", " lv").2, vec![Action::ViewPdf]);
-    assert_eq!(run_full("", " g").2, vec![Action::EditGoal]);
-    // Space l alone waits; the timeout compiles
-    let (mut buf, mut vim, mut actions) = run_full("", " l");
-    assert!(actions.is_empty());
-    assert!(vim.waiting_after_leader_l());
-    vim.leader_timeout(&mut actions);
-    assert_eq!(actions, vec![Action::Compile]);
-    // Space never inserts text in Normal mode
-    vim.handle_key(&mut buf, &mut OneRowPerLine, KeyPress::ch(' '), &mut actions);
-    vim.handle_key(&mut buf, &mut OneRowPerLine, KeyPress::ch('x'), &mut actions);
-    assert_eq!(buf.to_text(), "\n");
+fn space_starts_a_shortcut_only_when_idle() {
+    // (the app catches Space shortcuts; the editor only says when it may)
+    let (_, vim, _) = run_full("abc", "");
+    assert!(vim.is_idle());
+    let (_, vim, _) = run_full("abc", "i");
+    assert!(!vim.is_idle(), "typing: Space is a space");
+    let (_, vim, _) = run_full("abc", "d");
+    assert!(!vim.is_idle(), "half a command");
+    let (_, vim, _) = run_full("abc", "f");
+    assert!(!vim.is_idle(), "f waits for a letter (f Space finds a space)");
+    // a Space that reaches the editor in Normal mode changes nothing
+    let (buf, _, actions) = run_full("abc", " ");
+    assert_eq!((buf.to_text().as_str(), actions.len()), ("abc\n", 0));
 }
 
 #[test]

@@ -16,7 +16,7 @@ use crate::meta::{self, SceneMeta, Status};
 use crate::project::{self, Book};
 use crate::stats::{self, count_words};
 use crate::view::theme;
-use crate::vim::{Action, Key, KeyPress};
+use crate::vim::{Key, KeyPress};
 
 const COL_W: f32 = 250.0;
 const COL_GAP: f32 = 18.0;
@@ -48,7 +48,6 @@ pub enum BoardEvent {
     /// Scenes were reordered.
     Reordered,
     Message(String),
-    Action(Action),
 }
 
 pub struct Board {
@@ -138,6 +137,11 @@ impl Board {
         vec![BoardEvent::Changed(card.path.clone())]
     }
 
+    /// True when Space would start a shortcut (nothing typed, nothing half typed).
+    pub fn is_idle(&self) -> bool {
+        self.prompt.is_none() && self.pending.is_empty()
+    }
+
     pub fn handle_key(&mut self, book: &Book, k: KeyPress) -> Vec<BoardEvent> {
         if let Some((field, input)) = self.prompt.as_mut() {
             let field = *field;
@@ -170,11 +174,6 @@ impl Board {
             let seq = format!("{}{c}", self.pending);
             self.pending.clear();
             return match seq.as_str() {
-                " p" => vec![BoardEvent::Close],
-                " e" => vec![BoardEvent::Action(Action::ToggleTree)],
-                " m" => vec![BoardEvent::Action(Action::Map)],
-                " l" => vec![BoardEvent::Action(Action::Compile)],
-                " b" => vec![BoardEvent::Action(Action::Backup)],
                 "gg" => {
                     self.row = 0;
                     Vec::new()
@@ -184,7 +183,7 @@ impl Board {
         }
         let rows = |b: &Board, c: usize| b.cols.get(c).map_or(0, |c| c.cards.len());
         match c {
-            ' ' | 'g' => self.pending = c.to_string(),
+            'g' => self.pending = c.to_string(),
             'q' => return vec![BoardEvent::Close],
             'h' if self.col > 0 => {
                 self.col -= 1;

@@ -21,7 +21,9 @@ use crate::input::{InputResult, LineInput};
 use crate::map::{MapEvent, MapView};
 use crate::plot::{Board, BoardEvent};
 use crate::project::{self, Book, FileKind};
-use crate::keys::{Cmd, Keymap, LeaderMatch};
+use crate::archive;
+use crate::keys::{self, Cmd, Keymap, LeaderMatch};
+use crate::palette::{Popup, PopupResult};
 use crate::settings;
 use crate::settings_page::{Section, SettingsEvent, SettingsPage};
 use crate::stats::{self, Config, Daily, count_words};
@@ -34,6 +36,8 @@ use crate::vim::{Action, Key, KeyPress, Mode, Vim};
 const AUTOSAVE_AFTER: Duration = Duration::from_millis(800);
 /// How long `Space l` waits for a following `v` before compiling.
 const LEADER_WAIT: Duration = Duration::from_millis(650);
+/// After Space and a short pause, a reminder shows the keys that can follow.
+const WHICH_KEY_AFTER: Duration = Duration::from_millis(500);
 /// Height of the two buttons (update, settings) under the tree.
 const FOOTER_H: f32 = 44.0;
 /// A new version of the open file is kept after this long without typing.
@@ -47,7 +51,7 @@ enum Page {
     Plot(Board),
     Map(MapView),
     History(HistoryView),
-    Settings(SettingsPage),
+    Settings(Box<SettingsPage>),
 }
 
 /// A backup running in the background.
@@ -94,6 +98,12 @@ pub struct App {
     /// Space was pressed: the letters typed after it, while a shortcut is
     /// being typed.
     leader: Option<String>,
+    /// The command palette or the book menu, when one is open.
+    popup: Option<Popup>,
+    /// Export or import of a book (.zip), running in the background.
+    transfer_rx: Option<Receiver<Transfer>>,
+    /// Colours of a theme being made or looked at are on screen (not saved).
+    theme_preview: bool,
     /// The system's folder window is open (for the backup folder): its
     /// answer, and when it opened.
     folder_rx: Option<(Receiver<Option<PathBuf>>, Instant)>,
@@ -134,7 +144,7 @@ fn mtime(p: &Path) -> Option<SystemTime> {
 
 /// egui key → our key. Letters and other printable keys arrive as text
 /// instead, except together with Ctrl.
-fn translate(key: egui::Key, ctrl: bool) -> Option<KeyPress> {
+fn translate(key: egui::Key, ctrl: bool, shift: bool) -> Option<KeyPress> {
     use egui::Key as K;
     let k = match key {
         K::Escape => Key::Esc,
@@ -161,7 +171,10 @@ fn translate(key: egui::Key, ctrl: bool) -> Option<KeyPress> {
         }
         _ => return None,
     };
-    Some(KeyPress { key: k, ctrl })
+    // Shift counts only for moving keys (Shift+arrows select); with
+    // letters it is already in the letter
+    let moving = matches!(k, Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End | Key::PageUp | Key::PageDown);
+    Some(KeyPress::new(k, ctrl, shift && (moving || ctrl)))
 }
 
 impl App {
@@ -213,6 +226,9 @@ impl App {
             keys: Keymap::load(),
             leader: None,
             folder_rx: None,
+            popup: None,
+            theme_preview: false,
+            transfer_rx: None,
             updater: Updater::new(),
             update_rect: Rect::NOTHING,
             settings_rect: Rect::NOTHING,
@@ -234,6 +250,7 @@ impl App {
             #[cfg(debug_assertions)]
             shot_done: Default::default(),
         };
+        app.set_typing();
         app.recount_all();
         app.daily = Daily::load(&app.book.root, &app.config.device, app.total_words());
         app.read_book_info();
@@ -673,10 +690,19 @@ impl App {
             self.vim.select_all(&mut self.buf);
             return true;
         }
-        match self.keys.ctrl(key, shift) {
+        let cmd = self.keys.ctrl(key, shift);
+        if self.popup.is_some() {
+            // the palette's own key closes it; other Ctrl keys move in it
+            if cmd == Some(Cmd::Palette) {
+                self.popup = None;
+                return true;
+            }
+            return false;
+        }
+        match cmd {
             Some(cmd) => {
                 self.leader = None;
-                self.run_action(cmd.action(), ctx);
+                self.run_cmd(cmd, ctx);
                 true
             }
             None => false,
@@ -684,6 +710,10 @@ impl App {
     }
 
     fn on_key(&mut self, k: KeyPress, ctx: &egui::Context, layout: &mut TextLayout) {
+        if let Some(popup) = self.popup.as_mut() {
+            let result = popup.handle_key(k);
+            return self.popup_result(result, ctx);
+        }
         if let Some(input) = self.goal_input.as_mut() {
             match input.handle(k) {
                 InputResult::Pending => {}
@@ -752,13 +782,130 @@ impl App {
         }
         let mut actions = Vec::new();
         self.vim.handle_key(&mut self.buf, layout, k, &mut actions);
-        if self.file.is_none() && self.buf.version != 0 || self.file.is_none() && self.vim.mode == Mode::Insert {
+        if self.file.is_none() && (self.buf.version != 0 || !self.vim.standard && self.vim.mode == Mode::Insert) {
             self.buf = Buffer::new();
             self.vim.reset();
             self.say("open or create a scene first: Space e".into());
         }
         for a in actions {
             self.run_action(a, ctx);
+        }
+    }
+
+    /// Runs a command from the registry (a shortcut, the palette or the menu).
+    fn run_cmd(&mut self, cmd: Cmd, ctx: &egui::Context) {
+        self.popup = None;
+        if let Some(action) = cmd.action() {
+            return self.run_action(action, ctx);
+        }
+        match cmd {
+            Cmd::Palette => {
+                self.save();
+                self.popup = Some(Popup::palette());
+            }
+            Cmd::KeysSettings => self.show_settings(Section::Keys),
+            Cmd::BackupSettings => self.show_settings(Section::Backup),
+            Cmd::CheckUpdates => self.updater.press(ctx),
+            Cmd::ExportProject => self.start_transfer(true, ctx),
+            Cmd::ImportProject => self.start_transfer(false, ctx),
+            Cmd::ShowFolder => {
+                if let Err(e) = compile::open_with_system(&self.book.root) {
+                    self.say(format!("cannot open the folder: {e}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn popup_result(&mut self, result: PopupResult, ctx: &egui::Context) {
+        match result {
+            PopupResult::Pending => {}
+            PopupResult::Close => self.popup = None,
+            PopupResult::Run(cmd) => self.run_cmd(cmd, ctx),
+        }
+    }
+
+    /// Export (`true`) or import of a whole book as a .zip: the system's
+    /// file window, then the packing, all in the background.
+    fn start_transfer(&mut self, export: bool, ctx: &egui::Context) {
+        if self.transfer_rx.is_some() {
+            return self.say("wait a moment: the last export or import is still running".into());
+        }
+        #[cfg(debug_assertions)]
+        if self.script.is_some() {
+            return self.say("(test: no file window)".into());
+        }
+        self.save();
+        let root = self.book.root.clone();
+        let parent = root.parent().map(Path::to_path_buf).unwrap_or_else(|| root.clone());
+        let title = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Book".into());
+        let (tx, rx) = channel();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let dialog = rfd::FileDialog::new().add_filter("Zip", &["zip"]).set_directory(&parent);
+            let done = if export {
+                let date = chrono::Local::now().format("%Y-%m-%d");
+                match dialog.set_title("Export the book").set_file_name(format!("{title} {date}.zip")).save_file() {
+                    None => Transfer::Cancelled,
+                    Some(mut target) => {
+                        if target.extension().is_none_or(|e| !e.eq_ignore_ascii_case("zip")) {
+                            target.set_extension("zip");
+                        }
+                        match archive::export(&root, &target) {
+                            Ok(n) => Transfer::Exported(target, n),
+                            Err(e) => Transfer::Failed(e),
+                        }
+                    }
+                }
+            } else {
+                match dialog.set_title("Import a book (.zip)").pick_file() {
+                    None => Transfer::Cancelled,
+                    Some(zip) => match archive::import(&zip, &parent) {
+                        Ok(book) => Transfer::Imported(book),
+                        Err(e) => Transfer::Failed(e),
+                    },
+                }
+            };
+            let _ = tx.send(done);
+            ctx2.request_repaint();
+        });
+        self.transfer_rx = Some(rx);
+        let what = if export { "choose where to save the zip in the window that opened…" } else { "choose the book's .zip in the window that opened…" };
+        self.message = Some((what.into(), Instant::now() + Duration::from_secs(3600)));
+    }
+
+    fn poll_transfer(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.transfer_rx else { return };
+        let done = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Transfer::Failed("the export stopped".into()),
+            Ok(d) => d,
+        };
+        self.transfer_rx = None;
+        self.message = None;
+        match done {
+            Transfer::Cancelled => {}
+            Transfer::Failed(e) => self.say(e),
+            Transfer::Exported(path, n) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                self.say(format!("exported {n} files to {name}"));
+            }
+            Transfer::Imported(book) => {
+                self.open_book(&book.to_string_lossy(), ctx);
+                self.say(format!("imported: {}", book.display()));
+            }
+        }
+    }
+
+    /// Opens Settings at one of its parts (it stays open if it already is).
+    fn show_settings(&mut self, section: Section) {
+        match &mut self.page {
+            Page::Settings(p) => p.show(section),
+            _ => {
+                self.save();
+                self.page = Page::Settings(Box::new(SettingsPage::new(section)));
+                self.tree.focused = false;
+            }
         }
     }
 
@@ -784,7 +931,8 @@ impl App {
     fn leader_key(&mut self, k: KeyPress, ctx: &egui::Context) {
         let Some(mut typed) = self.leader.take() else { return };
         let c = match k.key {
-            Key::Char(c) if !k.ctrl && c != ' ' => c,
+            // Space Space is a shortcut too (the palette)
+            Key::Char(c) if !k.ctrl && (c != ' ' || typed.is_empty()) => c,
             Key::Backspace if !typed.is_empty() => {
                 typed.pop();
                 self.leader = Some(typed);
@@ -796,7 +944,7 @@ impl App {
                 if let LeaderMatch::Exact { cmd, .. } = self.keys.leader(&typed)
                     && k.key == Key::Enter
                 {
-                    self.run_action(cmd.action(), ctx);
+                    self.run_cmd(cmd, ctx);
                 }
                 return;
             }
@@ -804,7 +952,7 @@ impl App {
         typed.push(c);
         match self.keys.leader(&typed) {
             LeaderMatch::None => self.say(format!("no shortcut {}", crate::keys::Binding::Leader(typed).label())),
-            LeaderMatch::Exact { cmd, longer: false } => self.run_action(cmd.action(), ctx),
+            LeaderMatch::Exact { cmd, longer: false } => self.run_cmd(cmd, ctx),
             LeaderMatch::Exact { longer: true, .. } | LeaderMatch::Prefix => {
                 self.leader = Some(typed);
                 self.leader_since = Some(Instant::now());
@@ -819,7 +967,7 @@ impl App {
             return;
         }
         self.save();
-        self.page = Page::Settings(SettingsPage::new(section));
+        self.page = Page::Settings(Box::new(SettingsPage::new(section)));
         self.tree.focused = false;
     }
 
@@ -829,17 +977,36 @@ impl App {
                 SettingsEvent::Close => self.page = Page::Text,
                 SettingsEvent::Message(m) => self.say(m),
                 SettingsEvent::KeysChanged => {}
+                SettingsEvent::Run(cmd) => self.run_cmd(cmd, ctx),
+                SettingsEvent::ShowTheme(t) => {
+                    settings::show_theme(ctx, t);
+                    self.theme_preview = true;
+                }
+                SettingsEvent::RestoreTheme => {
+                    settings::apply_theme(ctx, &self.config);
+                    self.theme_preview = false;
+                }
                 SettingsEvent::BackupNow => self.start_backup(ctx),
                 SettingsEvent::ChooseBackupFolder => self.choose_backup_folder(ctx),
                 SettingsEvent::Saved(redo) => {
                     if redo.fonts {
                         settings::apply_fonts(ctx, &self.config);
                     }
-                    if redo.theme {
+                    if redo.theme || self.theme_preview {
                         settings::apply_theme(ctx, &self.config);
+                        self.theme_preview = false;
                     }
                     if self.config.device != self.device {
                         self.device_renamed();
+                    }
+                    if redo.typing {
+                        self.set_typing();
+                        let how = if self.config.standard {
+                            "Standard typing: type at once, Ctrl+Z undo, Ctrl+F find; shortcuts with Ctrl"
+                        } else {
+                            "Vim keys: i to type, Esc to stop; shortcuts with Space"
+                        };
+                        self.say(how.into());
                     }
                 }
             }
@@ -901,6 +1068,13 @@ impl App {
             }
             None => {} // cancelled
         }
+    }
+
+    /// Vim keys or Standard typing, as in the settings.
+    fn set_typing(&mut self) {
+        self.vim.set_standard(self.config.standard);
+        keys::set_ctrl_first(self.config.standard);
+        self.buf.cursor = self.buf.clamp(self.buf.cursor, self.vim.mode == Mode::Insert);
     }
 
     /// The device got a new name: this book's history and daily log follow it.
@@ -1177,7 +1351,9 @@ impl App {
     }
 
     fn paste(&mut self, text: &str) {
-        if let Some(i) = self.goal_input.as_mut() {
+        if let Some(p) = self.popup.as_mut() {
+            p.paste(text);
+        } else if let Some(i) = self.goal_input.as_mut() {
             i.paste(text);
         } else if let Some(i) = self.book_input.as_mut() {
             i.paste(text);
@@ -1206,6 +1382,12 @@ impl App {
     }
 
     fn handle_input(&mut self, ctx: &egui::Context, layout: &mut TextLayout, editor_area: Rect) {
+        // test mode: only the script types and clicks, never a real key or
+        // mouse (the test window may show up under someone's hands)
+        #[cfg(debug_assertions)]
+        if self.script.is_some() {
+            return;
+        }
         let (events, dropped) = ctx.input(|i| (i.events.clone(), i.raw.dropped_files.clone()));
         for e in events {
             match e {
@@ -1214,7 +1396,7 @@ impl App {
                     if ctrl && self.ctrl_shortcut(key, modifiers.shift, ctx) {
                         continue;
                     }
-                    if let Some(k) = translate(key, ctrl) {
+                    if let Some(k) = translate(key, ctrl, modifiers.shift) {
                         self.on_key(k, ctx, layout);
                     }
                 }
@@ -1246,7 +1428,9 @@ impl App {
                         MouseWheelUnit::Line => delta * 40.0,
                         MouseWheelUnit::Page => delta * layout.view_height,
                     };
-                    if pointer_in_editor && let Page::Plot(b) = &mut self.page {
+                    if let Some(p) = self.popup.as_mut() {
+                        p.scroll_by(if px.y > 0.0 { -1 } else { 1 });
+                    } else if pointer_in_editor && let Page::Plot(b) = &mut self.page {
                         // Shift + wheel scrolls sideways
                         b.scroll_by(if modifiers.shift { vec2(px.y, px.x) } else { px });
                     } else if pointer_in_editor && let Page::Map(m) = &mut self.page {
@@ -1285,8 +1469,16 @@ impl App {
         if clicked && let Some(pos) = pos {
             self.click(pos, double, ctx);
         }
+        // dragging on the colour wheel and sliders of a theme
+        if let (Some(pos), Page::Settings(p)) = (pos, &mut self.page)
+            && (pressed || down || p.previewing())
+        {
+            let events = p.pointer(pos, pressed, down);
+            self.settings_events(events, ctx);
+        }
         let in_text = |app: &Self, p: Pos2| {
             matches!(app.page, Page::Text)
+                && app.popup.is_none()
                 && app.file.is_some()
                 && editor_area.contains(p) && !app.counter_rect.contains(p) && !(app.tree.open && app.tree_rect.contains(p))
         };
@@ -1334,6 +1526,16 @@ impl App {
     }
 
     fn click(&mut self, pos: Pos2, double: bool, ctx: &egui::Context) {
+        if let Some(popup) = self.popup.as_mut() {
+            let result = popup.click(pos);
+            return self.popup_result(result, ctx);
+        }
+        if self.tree.open && self.tree.title_rect.contains(pos) {
+            let r = self.tree.title_rect;
+            self.save();
+            self.popup = Some(Popup::menu(pos2(r.left() - 6.0, r.bottom() + 6.0)));
+            return;
+        }
         if self.counter_rect.contains(pos) {
             return self.run_action(Action::EditGoal, ctx);
         }
@@ -1408,6 +1610,13 @@ impl App {
             }
         }
 
+        // the Space reminder shows after a short pause
+        if self.leader.is_some()
+            && let Some(since) = self.leader_since
+            && since.elapsed() < WHICH_KEY_AFTER
+        {
+            ctx.request_repaint_after(WHICH_KEY_AFTER - since.elapsed());
+        }
         // Space l: wait a moment for a possible Space l v, then run Space l
         if let Some(typed) = &self.leader
             && let LeaderMatch::Exact { cmd, longer: true } = self.keys.leader(typed)
@@ -1415,7 +1624,7 @@ impl App {
             let since = *self.leader_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= LEADER_WAIT {
                 self.leader = None;
-                self.run_action(cmd.action(), ctx);
+                self.run_cmd(cmd, ctx);
             } else {
                 ctx.request_repaint_after(LEADER_WAIT - since.elapsed());
             }
@@ -1446,7 +1655,15 @@ impl App {
             keys.push(k);
         }
         let waiting = script.resume.is_some() || !script.steps.is_empty();
-        for k in keys {
+        for step in keys {
+            let k = match step {
+                crate::script::Step::Key(k) => k,
+                crate::script::Step::Click(x, y) => {
+                    self.click(pos2(x, y), false, ctx);
+                    continue;
+                }
+                crate::script::Step::Wait => continue,
+            };
             let shortcut = k.ctrl
                 && match k.key {
                     Key::Char(c) => egui::Key::from_name(&c.to_ascii_uppercase().to_string())
@@ -1585,6 +1802,51 @@ impl App {
             painter.rect_filled(r.expand2(vec2(10.0, 4.0)), 4.0, theme::t().bg);
             painter.galley(r.min, galley, theme::t().faint);
         }
+
+        self.draw_which_key(&painter, area);
+        if let Some(popup) = self.popup.as_mut() {
+            let hover = painter.ctx().input(|i| i.pointer.hover_pos());
+            popup.draw(&painter, full, &self.keys, hover);
+        }
+    }
+
+    /// After Space and a short pause: the keys that can come next, with
+    /// what they do (like which-key in Neovim). Not shown while waiting for
+    /// a possible longer shortcut (Space l, then maybe v).
+    fn draw_which_key(&self, painter: &egui::Painter, area: Rect) {
+        let (Some(typed), Some(since)) = (&self.leader, self.leader_since) else { return };
+        if since.elapsed() < WHICH_KEY_AFTER || matches!(self.keys.leader(typed), LeaderMatch::Exact { .. }) {
+            return;
+        }
+        let next = self.keys.next_keys(typed);
+        if next.is_empty() {
+            return;
+        }
+        let t = theme::t();
+        let font = FontId::proportional(14.0);
+        let col_w = 220.0;
+        let row_h = 26.0;
+        let inner_w = (area.width() - 60.0).min(4.0 * col_w);
+        let cols = ((inner_w / col_w).floor() as usize).max(1);
+        let rows = next.len().div_ceil(cols);
+        let box_w = cols as f32 * col_w + 28.0;
+        let box_h = rows as f32 * row_h + 22.0;
+        let rect = Rect::from_min_size(pos2(area.center().x - box_w / 2.0, area.bottom() - 46.0 - box_h), vec2(box_w, box_h));
+        painter.rect(rect, 8.0, t.panel, egui::Stroke::new(1.0, t.row.gamma_multiply(1.8)), egui::StrokeKind::Inside);
+        for (n, item) in next.iter().enumerate() {
+            let (col, row) = (n / rows, n % rows);
+            let x = rect.left() + 14.0 + col as f32 * col_w;
+            let y = rect.top() + 11.0 + row as f32 * row_h + row_h / 2.0;
+            let key = if item.key == ' ' { "Space".to_string() } else { item.key.to_string() };
+            painter.text(pos2(x, y), Align2::LEFT_CENTER, key, font.clone(), t.accent);
+            let name = match (item.cmd, item.more) {
+                (Some(cmd), true) => format!("{} …", keys::info(cmd).name),
+                (Some(cmd), false) => keys::info(cmd).name.to_string(),
+                (None, _) => "more …".to_string(),
+            };
+            let clip = Rect::from_min_size(pos2(x + 52.0, y - row_h / 2.0), vec2(col_w - 60.0, row_h));
+            painter.with_clip_rect(clip).text(pos2(x + 52.0, y), Align2::LEFT_CENTER, name, font.clone(), t.text);
+        }
     }
 }
 
@@ -1670,7 +1932,13 @@ impl eframe::App for App {
         self.poll_compile();
         self.poll_backup();
         self.poll_folder(&ctx);
+        self.poll_transfer(&ctx);
         self.poll_update(&ctx);
+        // a theme only looked at (not saved) never stays after Settings
+        if self.theme_preview && !matches!(&self.page, Page::Settings(p) if p.previewing()) {
+            settings::apply_theme(&ctx, &self.config);
+            self.theme_preview = false;
+        }
 
         let full = ui.max_rect();
         let tree_w = self.tree_width(full.width());
@@ -1715,6 +1983,14 @@ impl eframe::App for App {
         self.backup_on_exit();
         self.on_exit_save();
     }
+}
+
+/// How an export or import of a book ended.
+enum Transfer {
+    Cancelled,
+    Failed(String),
+    Exported(PathBuf, usize),
+    Imported(PathBuf),
 }
 
 /// How the backup stands, in one line for Settings.

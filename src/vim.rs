@@ -33,18 +33,28 @@ pub enum Key {
 pub struct KeyPress {
     pub key: Key,
     pub ctrl: bool,
+    /// Shift with an arrow, Home, End or a page key (selects in Standard
+    /// typing). Letters come already big or small, without it.
+    pub shift: bool,
 }
 
 impl KeyPress {
     pub fn plain(key: Key) -> Self {
-        KeyPress { key, ctrl: false }
+        KeyPress { key, ctrl: false, shift: false }
     }
     pub fn ch(c: char) -> Self {
-        KeyPress { key: Key::Char(c), ctrl: false }
+        KeyPress { key: Key::Char(c), ctrl: false, shift: false }
+    }
+    pub fn new(key: Key, ctrl: bool, shift: bool) -> Self {
+        KeyPress { key, ctrl, shift }
     }
     #[cfg(test)]
     pub fn ctrl(c: char) -> Self {
-        KeyPress { key: Key::Char(c), ctrl: true }
+        KeyPress { key: Key::Char(c), ctrl: true, shift: false }
+    }
+    #[cfg(test)]
+    pub fn shifted(key: Key) -> Self {
+        KeyPress { key, ctrl: false, shift: true }
     }
 }
 
@@ -520,6 +530,12 @@ pub struct Vim {
     replaying: bool,
     /// The count typed before the current command (`5G`), if any.
     last_count: Option<usize>,
+    /// Standard typing instead of Vim keys (see `standard.rs`).
+    pub standard: bool,
+    /// Standard typing: the other end of the selection.
+    sel: Option<Pos>,
+    /// Standard typing: the kind of the change going on (undo steps).
+    edit: Option<standard::Edit>,
 }
 
 impl Default for Vim {
@@ -544,12 +560,23 @@ impl Vim {
             last_change: Vec::new(),
             replaying: false,
             last_count: None,
+            standard: false,
+            sel: None,
+            edit: None,
         }
+    }
+
+    /// Switches between Vim keys and Standard typing.
+    pub fn set_standard(&mut self, standard: bool) {
+        self.standard = standard;
+        self.reset();
     }
 
     /// Back to Normal mode with nothing pending (used when another file opens).
     pub fn reset(&mut self) {
-        self.mode = Mode::Normal;
+        self.mode = if self.standard { Mode::Insert } else { Mode::Normal };
+        self.sel = None;
+        self.edit = None;
         self.pending.clear();
         self.cmdline.clear();
         self.want_x = None;
@@ -563,13 +590,18 @@ impl Vim {
 
     /// True when a key now starts a new command (Normal mode, nothing
     /// half typed): then Space is the start of a shortcut.
+    /// (Never in Standard typing: there Space is always a space.)
     pub fn is_idle(&self) -> bool {
-        self.mode == Mode::Normal && self.pending.is_empty()
+        !self.standard && self.mode == Mode::Normal && self.pending.is_empty()
     }
 
     /// The selected text range in Visual modes: `(start, end)` inclusive,
     /// or whole lines for Visual Line.
     pub fn selection(&self, buf: &Buffer) -> Option<(Pos, Pos, bool)> {
+        if self.standard {
+            let (a, b) = self.std_selection(buf)?;
+            return Some((a, buf.prev_pos(b).unwrap_or(a), false));
+        }
         match self.mode {
             Mode::Visual | Mode::VisualLine => {
                 let (a, b) = order(self.anchor, buf.cursor);
@@ -582,6 +614,9 @@ impl Vim {
     // ------------------------------------------------------------------
 
     pub fn handle_key(&mut self, buf: &mut Buffer, rows: &mut dyn Rows, k: KeyPress, actions: &mut Vec<Action>) {
+        if self.standard {
+            return self.standard_key(buf, rows, k, actions);
+        }
         // Ctrl-[ and Ctrl-c work as Escape everywhere
         let k = if k.ctrl && matches!(k.key, Key::Char('[') | Key::Char('c')) { KeyPress::plain(Key::Esc) } else { k };
 
@@ -613,6 +648,8 @@ impl Vim {
     pub fn click(&mut self, buf: &mut Buffer, p: Pos) {
         self.pending.clear();
         self.want_x = None;
+        self.sel = None;
+        self.edit = None;
         if self.mode == Mode::Command {
             self.mode = Mode::Normal;
         }
@@ -624,6 +661,12 @@ impl Vim {
     pub fn select(&mut self, buf: &mut Buffer, from: Pos, to: Pos) {
         self.pending.clear();
         self.want_x = None;
+        if self.standard {
+            self.edit = None;
+            self.sel = Some(buf.clamp(from, true));
+            buf.cursor = buf.clamp(to, true);
+            return;
+        }
         self.leave_insert(buf);
         self.mode = Mode::Visual;
         self.anchor = buf.clamp(from, false);
@@ -647,7 +690,9 @@ impl Vim {
         while b + 1 < chars.len() && is_word(chars[b + 1]) == kind && !chars[b + 1].is_whitespace() == !chars[p.col].is_whitespace() {
             b += 1;
         }
-        self.select(buf, Pos::new(p.line, a), Pos::new(p.line, b));
+        // (Standard typing selects up to the cursor, not including it)
+        let end = if self.standard { b + 1 } else { b };
+        self.select(buf, Pos::new(p.line, a), Pos::new(p.line, end));
     }
 
     /// Ends Insert mode like Esc does (keeps undo and `.` correct).
@@ -664,6 +709,13 @@ impl Vim {
 
     /// Ctrl+A: select the whole file.
     pub fn select_all(&mut self, buf: &mut Buffer) {
+        if self.standard {
+            let last = buf.line_count() - 1;
+            self.sel = Some(Pos::new(0, 0));
+            buf.cursor = Pos::new(last, buf.line_len(last));
+            self.edit = None;
+            return;
+        }
         self.leave_insert(buf);
         self.pending.clear();
         self.mode = Mode::VisualLine;
@@ -673,12 +725,18 @@ impl Vim {
     }
 
     pub fn has_selection(&self) -> bool {
+        if self.standard {
+            return self.sel.is_some();
+        }
         matches!(self.mode, Mode::Visual | Mode::VisualLine)
     }
 
     pub fn paste_text(&mut self, buf: &mut Buffer, text: &str) {
         if text.is_empty() {
             return;
+        }
+        if self.standard && self.mode != Mode::Command {
+            return self.std_paste(buf, text);
         }
         match self.mode {
             Mode::Insert => {
@@ -710,6 +768,9 @@ impl Vim {
 
     /// Ctrl+C in Visual mode: copy the selection and leave Visual mode.
     pub fn copy_selection(&mut self, buf: &mut Buffer, actions: &mut Vec<Action>) {
+        if self.standard {
+            return self.std_copy(buf, false, actions);
+        }
         if matches!(self.mode, Mode::Visual | Mode::VisualLine) {
             let range = self.visual_range(buf);
             self.operate(buf, Op::Yank, range, actions);
@@ -719,6 +780,9 @@ impl Vim {
 
     /// Ctrl+X in Visual mode: copy the selection, delete it, leave Visual mode.
     pub fn cut_selection(&mut self, buf: &mut Buffer, actions: &mut Vec<Action>) {
+        if self.standard {
+            return self.std_copy(buf, true, actions);
+        }
         if matches!(self.mode, Mode::Visual | Mode::VisualLine) {
             let range = self.visual_range(buf);
             let text = match range {
@@ -1763,6 +1827,8 @@ fn toggle_case(s: &str) -> String {
         })
         .collect()
 }
+
+mod standard;
 
 #[cfg(test)]
 mod tests;

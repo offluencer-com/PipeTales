@@ -1,7 +1,7 @@
 //! Every command of the app in one list, with its name, its group and its
-//! shortcuts. The keys, the Keys page in Settings and (later) the command
-//! palette and the book menu are all made from this list, so a command has
-//! one name everywhere and two commands never share a key.
+//! shortcuts. The keys, the Keys page in Settings, the command palette, the
+//! Space reminder (which-key) and the book menu are all made from this list,
+//! so a command has one name everywhere and two commands never share a key.
 //!
 //! Shortcuts are of two kinds:
 //! - `Space` + letters (the leader, as in Neovim), e.g. `Space l v`;
@@ -11,6 +11,7 @@
 //! per changed command: `history = Space h, Ctrl+Shift+H` (`none` = no key).
 
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui;
 
@@ -32,7 +33,14 @@ pub enum Cmd {
     ViewPdf,
     Backup,
     OpenBook,
+    ShowFolder,
+    ExportProject,
+    ImportProject,
     Settings,
+    BackupSettings,
+    KeysSettings,
+    Palette,
+    CheckUpdates,
     Quit,
 }
 
@@ -43,26 +51,55 @@ pub struct Info {
     /// Shown in Settings (and later in the palette and menus).
     pub name: &'static str,
     pub group: &'static str,
+    /// More words the palette finds it by ("export" finds "Build the PDF").
+    pub words: &'static str,
     /// Default shortcuts, written like in `keys.txt`.
     pub default: &'static [&'static str],
 }
 
 /// All commands, in the order Settings shows them.
 pub const COMMANDS: &[Info] = &[
-    Info { cmd: Cmd::Save, id: "save", name: "Save", group: "Writing", default: &["Space w", "Ctrl+S"] },
-    Info { cmd: Cmd::Goal, id: "goal", name: "Daily goal", group: "Writing", default: &["Space g", "Ctrl+G"] },
-    Info { cmd: Cmd::History, id: "history", name: "History of this file", group: "Writing", default: &["Space h", "Ctrl+Shift+H"] },
-    Info { cmd: Cmd::ToggleTree, id: "tree", name: "Show or hide the tree", group: "Moving around", default: &["Space e", "Ctrl+E"] },
-    Info { cmd: Cmd::FocusTree, id: "focus_tree", name: "Go to the tree", group: "Moving around", default: &["Ctrl+H"] },
-    Info { cmd: Cmd::FocusText, id: "focus_text", name: "Go to the text", group: "Moving around", default: &["Ctrl+L"] },
-    Info { cmd: Cmd::Plot, id: "plot", name: "Plot board", group: "Moving around", default: &["Space p", "Ctrl+Shift+B"] },
-    Info { cmd: Cmd::Map, id: "map", name: "Map", group: "Moving around", default: &["Space m", "Ctrl+Shift+M"] },
-    Info { cmd: Cmd::Compile, id: "pdf", name: "Build the PDF", group: "Book", default: &["Space l", "Space l l", "Ctrl+P"] },
-    Info { cmd: Cmd::ViewPdf, id: "view_pdf", name: "Open the PDF", group: "Book", default: &["Space l v", "Ctrl+Shift+P"] },
-    Info { cmd: Cmd::Backup, id: "backup", name: "Back up now", group: "Book", default: &["Space b", "Ctrl+Shift+S"] },
-    Info { cmd: Cmd::OpenBook, id: "open_book", name: "Open another book", group: "Book", default: &["Space o", "Ctrl+O"] },
-    Info { cmd: Cmd::Settings, id: "settings", name: "Settings", group: "App", default: &["Space s", "Ctrl+Comma"] },
-    Info { cmd: Cmd::Quit, id: "quit", name: "Quit", group: "App", default: &["Space q", "Ctrl+Q"] },
+    Info { cmd: Cmd::Save, id: "save", name: "Save", group: "Writing", words: "write", default: &["Space w", "Ctrl+S"] },
+    Info { cmd: Cmd::Goal, id: "goal", name: "Daily goal", group: "Writing", words: "words target count", default: &["Space g", "Ctrl+G"] },
+    Info { cmd: Cmd::History, id: "history", name: "History of this file", group: "Writing", words: "versions restore undo older scene", default: &["Space h", "Ctrl+Shift+H"] },
+    Info { cmd: Cmd::ToggleTree, id: "tree", name: "Show or hide the tree", group: "Moving around", words: "files chapters scenes sidebar explorer", default: &["Space e", "Ctrl+E"] },
+    Info { cmd: Cmd::FocusTree, id: "focus_tree", name: "Go to the tree", group: "Moving around", words: "files sidebar", default: &["Ctrl+H"] },
+    Info { cmd: Cmd::FocusText, id: "focus_text", name: "Go to the text", group: "Moving around", words: "editor writing", default: &["Ctrl+L"] },
+    Info { cmd: Cmd::Plot, id: "plot", name: "Plot board", group: "Moving around", words: "cards outline story", default: &["Space p", "Ctrl+Shift+B"] },
+    Info { cmd: Cmd::Map, id: "map", name: "Map", group: "Moving around", words: "atlas world picture", default: &["Space m", "Ctrl+Shift+M"] },
+    Info { cmd: Cmd::Compile, id: "pdf", name: "Build the PDF", group: "Book", words: "export compile print latex make", default: &["Space l", "Space l l", "Ctrl+P"] },
+    Info { cmd: Cmd::ViewPdf, id: "view_pdf", name: "Open the PDF", group: "Book", words: "show view read export", default: &["Space l v", "Ctrl+Shift+P"] },
+    Info { cmd: Cmd::Backup, id: "backup", name: "Back up now", group: "Book", words: "backup copy save sync safety", default: &["Space b", "Ctrl+Shift+S"] },
+    Info { cmd: Cmd::OpenBook, id: "open_book", name: "Open another book", group: "Book", words: "books new create switch project folder", default: &["Space o", "Ctrl+O"] },
+    Info { cmd: Cmd::ExportProject, id: "export_project", name: "Export project (.zip)…", group: "Book", words: "zip archive share send copy move", default: &[] },
+    Info { cmd: Cmd::ImportProject, id: "import_project", name: "Import project (.zip)…", group: "Book", words: "zip archive unpack open receive", default: &[] },
+    Info { cmd: Cmd::ShowFolder, id: "show_folder", name: "Show the book folder", group: "Book", words: "files explorer finder open location", default: &[] },
+    Info { cmd: Cmd::Settings, id: "settings", name: "Settings", group: "App", words: "preferences options theme font size spacing width", default: &["Space s", "Ctrl+Comma"] },
+    Info { cmd: Cmd::BackupSettings, id: "backup_settings", name: "Backup settings", group: "App", words: "backup folder sync device name computer", default: &[] },
+    Info { cmd: Cmd::KeysSettings, id: "keys_settings", name: "Keyboard shortcuts", group: "App", words: "keys keybindings hotkeys change", default: &[] },
+    Info { cmd: Cmd::Palette, id: "palette", name: "Find a command", group: "App", words: "palette search commands", default: &["Space Space", "Ctrl+K"] },
+    Info { cmd: Cmd::CheckUpdates, id: "update", name: "Check for updates", group: "App", words: "update new version upgrade", default: &[] },
+    Info { cmd: Cmd::Quit, id: "quit", name: "Quit", group: "App", words: "exit close", default: &["Space q", "Ctrl+Q"] },
+];
+
+/// The book menu (a click on the book's title): the rare things, and the
+/// same names as everywhere else. `None` is a line between groups.
+pub const MENU: &[Option<Cmd>] = &[
+    Some(Cmd::OpenBook),
+    Some(Cmd::ShowFolder),
+    None,
+    Some(Cmd::ExportProject),
+    Some(Cmd::ImportProject),
+    None,
+    Some(Cmd::Compile),
+    Some(Cmd::ViewPdf),
+    None,
+    Some(Cmd::History),
+    Some(Cmd::Backup),
+    None,
+    Some(Cmd::Settings),
+    Some(Cmd::KeysSettings),
+    Some(Cmd::CheckUpdates),
 ];
 
 pub fn info(cmd: Cmd) -> &'static Info {
@@ -70,8 +107,10 @@ pub fn info(cmd: Cmd) -> &'static Info {
 }
 
 impl Cmd {
-    pub fn action(self) -> Action {
-        match self {
+    /// The editor's action for this command, when it is one of those (the
+    /// others are done by the app itself).
+    pub fn action(self) -> Option<Action> {
+        Some(match self {
             Cmd::ToggleTree => Action::ToggleTree,
             Cmd::FocusTree => Action::FocusTree,
             Cmd::FocusText => Action::FocusText,
@@ -86,7 +125,8 @@ impl Cmd {
             Cmd::OpenBook => Action::OpenBook,
             Cmd::Settings => Action::Settings,
             Cmd::Quit => Action::Quit,
-        }
+            Cmd::ShowFolder | Cmd::ExportProject | Cmd::ImportProject | Cmd::BackupSettings | Cmd::KeysSettings | Cmd::Palette | Cmd::CheckUpdates => return None,
+        })
     }
 }
 
@@ -123,7 +163,8 @@ impl Binding {
     pub fn parse(text: &str) -> Option<Binding> {
         let text = text.trim();
         if let Some(rest) = text.strip_prefix("Space") {
-            let letters: String = rest.split_whitespace().collect();
+            // "Space Space" is Space pressed twice
+            let letters: String = rest.split_whitespace().map(|w| if w == "Space" { " " } else { w }).collect();
             let ok = !letters.is_empty() && letters.chars().all(|c| !c.is_control());
             return ok.then_some(Binding::Leader(letters));
         }
@@ -140,7 +181,7 @@ impl Binding {
     pub fn label(&self) -> String {
         match self {
             Binding::Leader(s) => {
-                let letters: Vec<String> = s.chars().map(String::from).collect();
+                let letters: Vec<String> = s.chars().map(|c| if c == ' ' { "Space".into() } else { c.to_string() }).collect();
                 format!("Space {}", letters.join(" "))
             }
             Binding::Ctrl { key, shift } => format!("Ctrl+{}{}", if *shift { "Shift+" } else { "" }, key.symbol_or_name()),
@@ -161,10 +202,22 @@ impl Binding {
             Binding::Ctrl { key, shift: false } if RESERVED.contains(key) => {
                 Some(format!("{} is already used for writing; choose another key", self.label()))
             }
-            Binding::Leader(s) if s.contains(' ') => Some("a Space shortcut cannot contain a space".into()),
+            Binding::Leader(s) if s.contains(' ') && s != " " => Some("a Space shortcut cannot contain a space".into()),
             _ => None,
         }
     }
+}
+
+/// Standard typing shows the Ctrl shortcuts first (Space is a space in the
+/// text there); Vim shows the Space ones first.
+static CTRL_FIRST: AtomicBool = AtomicBool::new(false);
+
+pub fn set_ctrl_first(yes: bool) {
+    CTRL_FIRST.store(yes, Ordering::Relaxed);
+}
+
+fn ctrl_first() -> bool {
+    CTRL_FIRST.load(Ordering::Relaxed)
 }
 
 /// What the letters typed after Space mean so far.
@@ -240,12 +293,23 @@ impl Keymap {
         self.keys.iter().find(|(c, _)| *c == cmd).map(|(_, l)| l.as_slice()).unwrap_or(&[])
     }
 
-    /// "Space h · Ctrl+Shift+H" (the first of each kind), or "".
+    /// "Space h · Ctrl+Shift+H" (the first of each kind), or "". With
+    /// Standard typing the Ctrl key comes first ("Ctrl+Shift+H · Space h").
     pub fn label(&self, cmd: Cmd) -> String {
         let list = self.bindings(cmd);
         let leader = list.iter().find(|b| matches!(b, Binding::Leader(_)));
         let ctrl = list.iter().find(|b| matches!(b, Binding::Ctrl { .. }));
-        [leader, ctrl].into_iter().flatten().map(Binding::label).collect::<Vec<_>>().join(" · ")
+        let both = if ctrl_first() { [ctrl, leader] } else { [leader, ctrl] };
+        both.into_iter().flatten().map(Binding::label).collect::<Vec<_>>().join(" · ")
+    }
+
+    /// All shortcuts of a command, in the order they are shown.
+    pub fn shown(&self, cmd: Cmd) -> Vec<&Binding> {
+        let mut list: Vec<&Binding> = self.bindings(cmd).iter().collect();
+        if ctrl_first() {
+            list.sort_by_key(|b| matches!(b, Binding::Leader(_)));
+        }
+        list
     }
 
     fn set_all(&mut self, cmd: Cmd, list: Vec<Binding>) {
@@ -321,11 +385,123 @@ impl Keymap {
         let want = Binding::Ctrl { key, shift };
         self.keys.iter().find(|(_, list)| list.contains(&want)).map(|(c, _)| *c)
     }
+
+    /// For the Space reminder: the keys that may come after `typed`, each
+    /// with the command it runs (if it is a whole shortcut) and whether
+    /// longer shortcuts go on from it.
+    pub fn next_keys(&self, typed: &str) -> Vec<Next> {
+        let mut out: Vec<Next> = Vec::new();
+        for (cmd, list) in &self.keys {
+            for b in list {
+                let Binding::Leader(s) = b else { continue };
+                let Some(rest) = s.strip_prefix(typed) else { continue };
+                let mut chars = rest.chars();
+                let Some(key) = chars.next() else { continue };
+                let whole = chars.next().is_none();
+                let i = match out.iter().position(|n| n.key == key) {
+                    Some(i) => i,
+                    None => {
+                        out.push(Next { key, cmd: None, more: false });
+                        out.len() - 1
+                    }
+                };
+                if whole {
+                    out[i].cmd = Some(*cmd);
+                } else {
+                    out[i].more = true;
+                }
+            }
+        }
+        out.sort_by_key(|n| (n.key != ' ', n.key.to_ascii_lowercase(), n.key));
+        out
+    }
+}
+
+/// One key in the Space reminder.
+#[derive(Debug, PartialEq)]
+pub struct Next {
+    pub key: char,
+    pub cmd: Option<Cmd>,
+    /// Longer shortcuts start with this key.
+    pub more: bool,
+}
+
+/// The commands that match what was typed in the palette, best first.
+/// Words of the name count most, then the extra words ("export"), then
+/// letters in order ("bpdf" finds "Build the PDF").
+pub fn find(query: &str) -> Vec<Cmd> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return COMMANDS.iter().map(|i| i.cmd).collect();
+    }
+    let mut found: Vec<(u8, usize, Cmd)> = Vec::new();
+    for (n, i) in COMMANDS.iter().enumerate() {
+        let name = i.name.to_lowercase();
+        let mut words = name.split_whitespace().chain(i.words.split_whitespace());
+        let score = if name.starts_with(&q) {
+            0
+        } else if name.split_whitespace().any(|w| w.starts_with(&q)) {
+            1
+        } else if q.split_whitespace().all(|w| words.clone().any(|x| x.starts_with(w))) {
+            2
+        } else if words.any(|x| x.contains(&q)) {
+            3
+        } else if in_order(&q, &name) {
+            4
+        } else {
+            continue;
+        };
+        found.push((score, n, i.cmd));
+    }
+    found.sort_by_key(|&(score, n, _)| (score, n));
+    found.into_iter().map(|(_, _, c)| c).collect()
+}
+
+/// All letters of `q` appear in `text` in the same order (spaces ignored).
+fn in_order(q: &str, text: &str) -> bool {
+    let mut it = text.chars();
+    q.chars().filter(|c| *c != ' ').all(|c| it.any(|t| t == c))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_palette_finds_commands_by_name_and_by_meaning() {
+        assert_eq!(find("").len(), COMMANDS.len());
+        let back = find("back");
+        assert_eq!(&back[..2], &[Cmd::Backup, Cmd::BackupSettings]);
+        assert_eq!(find("export")[..3], [Cmd::ExportProject, Cmd::Compile, Cmd::ViewPdf]);
+        assert_eq!(find("zip")[..2], [Cmd::ExportProject, Cmd::ImportProject]);
+        assert_eq!(find("open pdf")[0], Cmd::ViewPdf);
+        assert_eq!(find("PDF")[0], Cmd::Compile);
+        assert_eq!(find("keys")[0], Cmd::KeysSettings);
+        assert_eq!(find("bpdf"), vec![Cmd::Compile]);
+        assert!(find("zzzz").is_empty());
+        // every command in the menu has a name, and nothing is there twice
+        let menu: Vec<Cmd> = MENU.iter().flatten().copied().collect();
+        for (i, c) in menu.iter().enumerate() {
+            assert!(!menu[i + 1..].contains(c));
+            assert!(!info(*c).name.is_empty());
+        }
+    }
+
+    #[test]
+    fn space_reminder_and_space_space() {
+        let k = Keymap::default();
+        let next = k.next_keys("");
+        assert_eq!(next[0], Next { key: ' ', cmd: Some(Cmd::Palette), more: false }, "Space Space first");
+        let l = next.iter().find(|n| n.key == 'l').unwrap();
+        assert_eq!((l.cmd, l.more), (Some(Cmd::Compile), true));
+        let after_l = k.next_keys("l");
+        assert_eq!(after_l.iter().map(|n| (n.key, n.cmd)).collect::<Vec<_>>(), vec![('l', Some(Cmd::Compile)), ('v', Some(Cmd::ViewPdf))]);
+        assert_eq!(k.leader(" "), LeaderMatch::Exact { cmd: Cmd::Palette, longer: false });
+        assert_eq!(Binding::parse("Space Space"), Some(Binding::Leader(" ".into())));
+        assert_eq!(Binding::Leader(" ".into()).label(), "Space Space");
+        assert_eq!(Binding::Leader(" ".into()).refused(), None);
+        assert!(Binding::Leader("a b".into()).refused().is_some());
+    }
 
     #[test]
     fn defaults_never_share_a_key() {

@@ -1,7 +1,8 @@
 //! Test helper, only in debug builds: types keys into the running app and
 //! saves a screenshot, so the real window can be checked automatically.
 //!
-//! VWRITER_TEST_KEYS="<Space>e jj<CR>"   keys in Vim notation; <Wait> pauses 0.8 s
+//! VWRITER_TEST_KEYS="<Space>e jj<CR>"   keys in Vim notation; <Wait> pauses 0.8 s;
+//!                                       <Click 120 40> clicks at that point
 //! VWRITER_TEST_SHOT=/path/shot.png      save a screenshot afterwards and quit
 
 use std::collections::VecDeque;
@@ -11,6 +12,7 @@ use crate::vim::{Key, KeyPress};
 
 pub enum Step {
     Key(KeyPress),
+    Click(f32, f32),
     Wait,
 }
 
@@ -33,7 +35,7 @@ impl Script {
     }
 
     /// Next key to type now, if any (respects <Wait>).
-    pub fn next(&mut self) -> Option<KeyPress> {
+    pub fn next(&mut self) -> Option<Step> {
         if let Some(t) = self.resume {
             if Instant::now() < t {
                 return None;
@@ -41,11 +43,11 @@ impl Script {
             self.resume = None;
         }
         match self.steps.pop_front()? {
-            Step::Key(k) => Some(k),
             Step::Wait => {
                 self.resume = Some(Instant::now() + Duration::from_millis(800));
                 None
             }
+            step => Some(step),
         }
     }
 }
@@ -66,13 +68,21 @@ fn parse(s: &str) -> VecDeque<Step> {
                 "Space" => Some(KeyPress::ch(' ')),
                 "Up" => Some(KeyPress::plain(Key::Up)),
                 "Down" => Some(KeyPress::plain(Key::Down)),
+                n if n.starts_with("Click ") => {
+                    let xy: Vec<f32> = n[6..].split_whitespace().filter_map(|v| v.parse().ok()).collect();
+                    if let [x, y] = xy[..] {
+                        out.push_back(Step::Click(x, y));
+                    }
+                    i += len + 1;
+                    continue;
+                }
                 "Wait" => {
                     out.push_back(Step::Wait);
                     i += len + 1;
                     continue;
                 }
                 n if n.starts_with("C-") && n.chars().count() == 3 => {
-                    Some(KeyPress { key: Key::Char(n.chars().nth(2).unwrap_or(' ')), ctrl: true })
+                    Some(KeyPress::new(Key::Char(n.chars().nth(2).unwrap_or(' ')), true, false))
                 }
                 _ => None,
             };

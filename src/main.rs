@@ -2,6 +2,8 @@
 //!
 //! The code is split into small parts:
 //! - `backup`  copy of the book in a backup folder
+//! - `archive` export / import a whole book as a .zip
+//! - `zip`     reading and writing .zip files
 //! - `buffer`  the text of the open file, undo/redo
 //! - `vim`     Vim keys (Normal, Insert, Visual, `:` commands)
 //! - `project` the book on disk: chapters, scenes, ideas, worldbuild, order
@@ -11,8 +13,11 @@
 //! - `tree`    the side tree (nvim-tree keys)
 //! - `input`   one-line text field (names, goal)
 //! - `keys`    every command with its shortcuts (Space and Ctrl keys)
+//! - `palette` the command palette and the book menu
 //! - `settings` theme, fonts, sizes, device name, backup folder (the values)
 //! - `settings_page` the Settings page (Page, Backup & Sync, Keys)
+//! - `themes`  your own colour themes (`themes.txt`)
+//! - `theme_editor` making one: colour wheel, sliders, name
 //! - `update`  the update button (new version from GitHub)
 //! - `net`     downloads (through the curl program)
 //! - `history` earlier versions of every file (scene history)
@@ -26,6 +31,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod archive;
 mod backup;
 mod buffer;
 mod compile;
@@ -35,6 +41,7 @@ mod input;
 mod map;
 mod meta;
 mod net;
+mod palette;
 mod plot;
 mod project;
 #[cfg(debug_assertions)]
@@ -43,10 +50,13 @@ mod keys;
 mod settings;
 mod settings_page;
 mod stats;
+mod theme_editor;
+mod themes;
 mod tree;
 mod update;
 mod view;
 mod vim;
+mod zip;
 
 use std::path::PathBuf;
 
@@ -79,7 +89,9 @@ fn main() -> eframe::Result {
             .with_title("Vwriter")
             .with_app_id("vwriter")
             .with_inner_size([1000.0, 760.0])
-            .with_min_inner_size([420.0, 300.0]),
+            .with_min_inner_size([420.0, 300.0])
+            // a test window never takes the keyboard from what you are doing
+            .with_active(!(cfg!(debug_assertions) && std::env::var_os("VWRITER_TEST_KEYS").is_some())),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };

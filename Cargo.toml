@@ -10,6 +10,9 @@ eframe = { version = "0.38", default-features = false, features = ["glow", "wayl
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rfd = "0.18.0"
+# zip files (export / import a book), both already used by the picture code
+miniz_oxide = "0.9"
+crc32fast = "1.5"
 
 [profile.release]
 opt-level = 3

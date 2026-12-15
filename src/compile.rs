@@ -445,9 +445,10 @@ mod tectonic {
     }
 }
 
-/// Opens any file (a picture) in the program the system uses for it.
+/// Opens a file (a picture) in the program the system uses for it, or a
+/// folder in the file manager.
 pub fn open_with_system(path: &Path) -> Result<(), String> {
-    if !path.is_file() {
+    if !path.exists() {
         return Err(format!("not found: {}", path.display()));
     }
     let program = if cfg!(windows) {

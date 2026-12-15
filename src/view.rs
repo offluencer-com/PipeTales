@@ -24,13 +24,16 @@ use crate::project::FileKind;
 use crate::compile::parse_image;
 use crate::vim::{Mode, Rows};
 
-/// Colours of the app. The current theme is one number, read with `t()`;
-/// changing it costs nothing, and egui notices the new colours by itself.
+/// Colours of the app, read with `t()`. A theme is made from four colours
+/// (background, tree, text, accent); the other shades come from them, so
+/// your own themes (`themes.rs`) work exactly like the built-in ones.
 pub mod theme {
     use eframe::egui::Color32;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::RwLock;
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Theme {
+        /// The name of a built-in theme ("" for your own; see `themes.rs`).
         pub name: &'static str,
         pub bg: Color32,
         pub panel: Color32,
@@ -98,15 +101,45 @@ pub mod theme {
         },
     ];
 
-    static CURRENT: AtomicUsize = AtomicUsize::new(0);
+    static CURRENT: RwLock<Theme> = RwLock::new(THEMES[0]);
 
-    /// The theme in use.
-    pub fn t() -> &'static Theme {
-        &THEMES[CURRENT.load(Ordering::Relaxed)]
+    /// The colours in use now.
+    pub fn t() -> Theme {
+        *CURRENT.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn set(index: usize) {
-        CURRENT.store(index.min(THEMES.len() - 1), Ordering::Relaxed);
+    pub fn set(theme: Theme) {
+        *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = theme;
+    }
+
+    /// A whole theme from its four colours: the faint text, the selection and
+    /// the chosen row are mixed from them (the built-in themes follow the
+    /// same rule, give or take).
+    pub fn derive(bg: Color32, panel: Color32, text: Color32, accent: Color32) -> Theme {
+        let dark = luminance(bg) < 0.5;
+        Theme {
+            name: "",
+            bg,
+            panel,
+            text,
+            faint: mix(bg, text, 0.45),
+            accent,
+            selection: mix(bg, accent, 0.3),
+            green: if dark { rgb(0x39d353) } else { rgb(0x2f8a3c) },
+            row: mix(panel, text, 0.08),
+            dark,
+        }
+    }
+
+    /// `a` moved toward `b` by `k` (0 = a, 1 = b).
+    pub fn mix(a: Color32, b: Color32, k: f32) -> Color32 {
+        let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * k).round() as u8;
+        Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+    }
+
+    /// How light a colour looks, 0 (black) to 1 (white).
+    pub fn luminance(c: Color32) -> f32 {
+        (0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32) / 255.0
     }
 }
 

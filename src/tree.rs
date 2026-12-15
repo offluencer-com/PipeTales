@@ -65,6 +65,8 @@ pub struct Tree {
     pending: String,
     /// Row rectangles from the last frame, for mouse clicks.
     rows: Vec<(Rect, usize)>,
+    /// The book's title from the last frame (a click opens the book menu).
+    pub title_rect: Rect,
 }
 
 /// Name of the small icon font (Lucide icons, ISC licence).
@@ -105,6 +107,7 @@ impl Tree {
             clip: None,
             pending: String::new(),
             rows: Vec::new(),
+            title_rect: Rect::NOTHING,
         };
         for dir in [project::CHAPTERS, project::IDEAS, project::WORLDBUILD] {
             t.expanded.insert(book.root.join(dir));
@@ -429,10 +432,18 @@ impl Tree {
         let font = FontId::proportional(FONT);
         // the book's title, so it is always clear which book this is
         let t = theme::t();
-        let title_g = painter.layout(title.to_string(), FontId::proportional(20.0), t.accent, rect.width() - 32.0);
+        // (with a small ▾: a click on it opens the book menu)
+        let title_g = painter.layout(title.to_string(), FontId::proportional(20.0), t.accent, rect.width() - 50.0);
         let title_h = title_g.size().y.min(52.0);
+        let at = pos2(rect.left() + 16.0, rect.top() + 14.0);
+        let last = title_g.rows.iter().take_while(|r| r.rect().bottom() <= title_h + 1.0).last().map_or(Rect::NOTHING, |r| r.rect());
+        let size = title_g.size();
+        let hot = painter.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| self.title_rect.contains(p));
         painter.with_clip_rect(Rect::from_min_size(rect.min, vec2(rect.width(), 16.0 + title_h)))
-            .galley(pos2(rect.left() + 16.0, rect.top() + 14.0), title_g, t.accent);
+            .galley(at, title_g, t.accent);
+        let chevron_at = pos2(at.x + last.right() + 12.0, at.y + last.center().y + 1.0);
+        crate::palette::chevron(painter, chevron_at, if hot { t.accent } else { t.faint });
+        self.title_rect = Rect::from_min_max(at, pos2((at.x + size.x).max(chevron_at.x) + 8.0, at.y + title_h)).expand(4.0);
         let sub_y = rect.top() + 14.0 + title_h + 10.0;
         painter.with_clip_rect(rect).text(pos2(rect.left() + 16.0, sub_y), Align2::LEFT_CENTER, subtitle, FontId::proportional(12.5), t.faint);
         painter.line_segment([pos2(rect.left() + 16.0, sub_y + 16.0), pos2(rect.right() - 16.0, sub_y + 16.0)], Stroke::new(1.0, t.row));

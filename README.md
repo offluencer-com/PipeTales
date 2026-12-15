@@ -32,13 +32,23 @@ vwriter ~/Documents/MyNovel    # open or create a book in this folder
 
 `Space o` opens or creates another book (type its folder path).
 
+**Finding things.** Three ways, all showing the same names and shortcuts:
+
+- **Command palette:** `Space Space` or `Ctrl+K`, then type what you want ("pdf",
+  "backup", "zip", "theme"…) and press `Enter`. Every command is there, with its
+  shortcut next to it.
+- **Space reminder:** press `Space` and wait half a second: a small panel shows the
+  keys that can follow and what they do.
+- **Book menu:** click the book's title (**Metanoja ▾**) at the top of the tree:
+  open another book, show the book folder, export or import the project, PDF,
+  history, backup, settings, keyboard shortcuts, updates.
+
 Under the side tree there are two buttons:
 
 - **update**: checks GitHub for a newer Vwriter. If there is one, the button turns
   into *install vX.Y.Z*; click it again and Vwriter downloads the new version,
   replaces itself and restarts. Nothing is checked unless you click it.
-- **settings**: theme, font, font size, line spacing, text width, this computer's
-  name and the backup folder (see below).
+- **settings**: the Settings page (see below).
 
 ## A book on disk
 
@@ -121,6 +131,18 @@ The sign left of the word counter shows the backup: ✓ done, ○ no backup fold
 a dot while it runs, ! when the last backup failed. Point at it to see when the last
 backup was made.
 
+## Export and import
+
+Book menu › **Export project (.zip)…** packs the whole book into one .zip file, to
+send it to someone or to move it to another computer. Left out: the `build` folder
+and the book's PDF (both are made again by `Space l`) and the history of versions
+(that is what the backup is for).
+
+Book menu › **Import project (.zip)…** unpacks such a zip next to the open book and
+opens it. It never overwrites anything: if a book with that name is already there,
+the new one is called "Metanoja (2)". A zip with file names that would leave its
+folder (`../`) is refused, and so is a zip without a book in it.
+
 ## Keys
 
 The leader key is `Space`, as in Neovim. Every leader shortcut also has a Ctrl
@@ -142,6 +164,7 @@ can be changed in Settings › Keys.
 | `Space b` | `Ctrl+Shift+S` | back up the book now |
 | | `Ctrl+H` / `Ctrl+L` | focus the tree / the text |
 | `Space s`, `S` in the tree | `Ctrl+,` | settings |
+| `Space Space` | `Ctrl+K` | command palette: find any command |
 | `U` in the tree | | update |
 
 When the tree is open but you are typing in the text, `Space e` moves to the tree;
@@ -163,6 +186,20 @@ The PDF opens in [zathura](https://pwmt.org/projects/zathura/) if it is installe
   `Esc`/`Ctrl+[` leaves.
 - `:wq`, `:q`, `:42` (go to paragraph 42), `:goal 1000`.
 - Yanking (`y`) also copies to the system clipboard; `Ctrl+V` pastes.
+
+### Standard typing (no Vim)
+
+Settings › Keys › **Typing: Standard** makes the text work like Word or Typora:
+
+- you type at once, there are no modes, and Space is a space;
+- arrows move, `Shift`+arrows select, `Ctrl`+arrows jump a word, `Home`/`End`;
+- typing over a selection replaces it; `Backspace`/`Delete` remove it;
+- `Ctrl+Z` undo (word by word), `Ctrl+Y` or `Ctrl+Shift+Z` redo, `Ctrl+F` find
+  (then `Enter` finds the next one), `Ctrl+A` select all, `Ctrl+C`/`X`/`V`;
+- the app's shortcuts are the Ctrl ones (`Ctrl+E` tree, `Ctrl+P` PDF, `Ctrl+K`
+  palette…), shown first everywhere. Space shortcuts still work outside the text.
+
+Every shortcut can still be changed in Settings › Keys, in both ways of typing.
 
 ### Side tree (nvim-tree style)
 
@@ -271,13 +308,15 @@ marked placeholders.
 ## Settings
 
 Click **settings** under the tree (or press `Space s`, `S` in the tree, or `Ctrl+,`).
-Settings is a page with three parts, chosen by clicking their names or with `Tab`
-(or `1` `2` `3`). Everything works with the mouse; with keys, `j`/`k` choose a row,
+Settings is a page with four parts, chosen by clicking their names or with `Tab`
+(or `1`…`4`). Everything works with the mouse; with keys, `j`/`k` choose a row,
 `h`/`l` change it, `Enter` opens or presses it, `r` puts it back to its default and
 `Esc` (or the ← arrow) goes back to your text. Every change shows at once and is
 saved. Space shortcuts (`Space e`, `Space s`…) work here as everywhere.
 
-**Page**, how your text looks, with a preview of your own text:
+**Page**, how your text looks, with a preview of your own text. Click a value (or
+press `Enter`) to see the list of all choices; `h`/`l` or the arrows still go one
+step at a time.
 
 - **Theme:** Dark (default), Wood (dark brown), Forest (dark green), Paper (soft
   warm white with dark text, easy on the eyes).
@@ -286,6 +325,16 @@ saved. Space shortcuts (`Space e`, `Space s`…) work here as everywhere.
   IBM Plex Mono. Only the chosen font is loaded, so they cost no speed or memory.
 - **Font size** (default 21), **line spacing** (default 1.55), **text width**
   (default 680).
+- **Your own themes:** open the theme list and choose **+ New theme…**. A theme is
+  four colours: *background*, *tree* (the side panel), *text* and *accent* (titles,
+  cursor). Pick each one on the colour wheel, with the *Hue*, *Saturation* and
+  *Brightness* sliders, or type it (`#1d1d20`). The whole app shows the theme while
+  you make it. Give it a name and **Save theme**. Your themes are in the same list,
+  with **edit** and **delete**. They are kept in `themes.txt` next to the settings
+  file (copy it to use them on another computer).
+
+**Compile:** **Build the PDF** and **Open the PDF**. The settings of the PDF (page
+size, fonts, chapter start, page numbers) will come here.
 
 **Backup & Sync:**
 
@@ -297,7 +346,8 @@ saved. Space shortcuts (`Space e`, `Space s`…) work here as everywhere.
   field. It shows in the history when you write the same book on more than one
   computer.
 
-**Keys:** every command with its shortcuts. `Enter` (or a click) on a command, then
+**Keys:** first **Typing: Vim / Standard** (see *Standard typing*), then every
+command with its shortcuts. `Enter` (or a click) on a command, then
 press the new shortcut: `Space` and one to three letters followed by `Enter`, or
 `Ctrl` (+ `Shift`) with a key. If another command had that shortcut, it gives it up
 (the message says which). `r` gives a command its default shortcuts back, `x`

@@ -2406,8 +2406,10 @@ name = "vwriter"
 version = "0.4.0"
 dependencies = [
  "chrono",
+ "crc32fast",
  "eframe",
  "image",
+ "miniz_oxide 0.9.1",
  "rfd",
 ]
 

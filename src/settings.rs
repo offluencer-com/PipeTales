@@ -8,9 +8,8 @@ use std::sync::Arc;
 use eframe::egui;
 
 use crate::stats::{self, Config, DEFAULT_FONT_SIZE, DEFAULT_LINE_SPACING, DEFAULT_WIDTH};
-use crate::view::theme;
-
-pub use crate::view::theme::THEMES;
+use crate::themes;
+use crate::view::theme::{self, THEMES};
 
 pub struct Font {
     pub name: &'static str,
@@ -33,10 +32,6 @@ pub const FONTS: [Font; 8] = [
 
 pub fn font_index(name: &str) -> Option<usize> {
     FONTS.iter().position(|f| f.name.eq_ignore_ascii_case(name))
-}
-
-pub fn theme_index(name: &str) -> Option<usize> {
-    THEMES.iter().position(|t| t.name.eq_ignore_ascii_case(name))
 }
 
 /// Loads the chosen font into egui. A font file from `font = ...` in the
@@ -66,16 +61,22 @@ pub fn apply_fonts(ctx: &egui::Context, config: &Config) {
 }
 
 /// Applies the theme of the config (colours of the whole app).
+/// A theme that is gone (deleted, or `themes.txt` not copied) means Dark.
 pub fn apply_theme(ctx: &egui::Context, config: &Config) {
-    let i = theme_index(&config.theme).unwrap_or(0);
-    theme::set(i);
-    ctx.set_visuals(if THEMES[i].dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+    show_theme(ctx, themes::find(&config.theme, &themes::load()).unwrap_or(THEMES[0]));
 }
 
+/// Shows these colours (also while a theme is being made, before it is saved).
+pub fn show_theme(ctx: &egui::Context, t: theme::Theme) {
+    theme::set(t);
+    ctx.set_visuals(if t.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+}
 
 /// A setting chosen with ‹ ›.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Choice {
+    /// Vim keys or Standard typing.
+    Typing,
     Theme,
     Font,
     Size,
@@ -88,12 +89,15 @@ pub enum Choice {
 pub struct Redo {
     pub fonts: bool,
     pub theme: bool,
+    /// Vim / Standard typing changed.
+    pub typing: bool,
 }
 
 /// Name and value as shown in Settings.
 pub fn describe(choice: Choice, c: &Config) -> (&'static str, String) {
     let default = |is: bool| if is { "  (default)" } else { "" };
     match choice {
+        Choice::Typing => ("Typing", if c.standard { "Standard".into() } else { "Vim".into() }),
         Choice::Theme => ("Theme", c.theme.clone()),
         Choice::Font => ("Font", if c.font.is_some() { "custom file".into() } else { c.typeface.clone() }),
         Choice::Size => ("Font size", format!("{}{}", c.font_size, default(c.font_size == DEFAULT_FONT_SIZE))),
@@ -108,9 +112,12 @@ pub fn step(choice: Choice, step: i32, c: &mut Config) -> Option<Redo> {
     let before = c.clone();
     let cycle = |i: usize, n: usize| ((i as i32 + step).rem_euclid(n as i32)) as usize;
     match choice {
+        Choice::Typing => c.standard = step != 0 && !c.standard,
         Choice::Theme => {
-            let i = if step == 0 { 0 } else { cycle(theme_index(&c.theme).unwrap_or(0), THEMES.len()) };
-            c.theme = THEMES[i].name.into();
+            let names = themes::names(&themes::load());
+            let now = names.iter().position(|n| n.eq_ignore_ascii_case(&c.theme)).unwrap_or(0);
+            let i = if step == 0 { 0 } else { cycle(now, names.len()) };
+            c.theme = names[i].clone();
         }
         Choice::Font => {
             let i = if step == 0 {
@@ -138,6 +145,53 @@ pub fn step(choice: Choice, step: i32, c: &mut Config) -> Option<Redo> {
         Choice::Width => {
             c.width = if step == 0 { DEFAULT_WIDTH } else { ((c.width / 20.0).round() * 20.0 + step as f32 * 20.0).clamp(400.0, 1400.0) };
         }
+    }
+    saved(before, c)
+}
+
+/// What the dropdown of a setting offers, and which one is in use now.
+pub fn options(choice: Choice, c: &Config) -> (Vec<String>, Option<usize>) {
+    let numbers = |list: Vec<f32>, now: f32, decimals: usize| {
+        let mut list = list;
+        if !list.iter().any(|v| (v - now).abs() < 0.001) {
+            list.push(now);
+            list.sort_by(f32::total_cmp);
+        }
+        let i = list.iter().position(|v| (v - now).abs() < 0.001);
+        (list.iter().map(|v| format!("{v:.decimals$}")).collect(), i)
+    };
+    match choice {
+        Choice::Typing => (vec!["Vim".into(), "Standard".into()], Some(c.standard as usize)),
+        Choice::Theme => {
+            let names = themes::names(&themes::load());
+            let i = names.iter().position(|n| n.eq_ignore_ascii_case(&c.theme));
+            (names, i)
+        }
+        Choice::Font => {
+            let i = if c.font.is_some() { None } else { font_index(&c.typeface) };
+            (FONTS.iter().map(|f| f.name.to_string()).collect(), i)
+        }
+        Choice::Size => numbers((12..=40).map(|v| v as f32).collect(), c.font_size, 0),
+        Choice::Spacing => numbers((20..=50).map(|v| v as f32 / 20.0).collect(), c.line_spacing, 2),
+        Choice::Width => numbers((10..=35).map(|v| v as f32 * 40.0).collect(), c.width, 0),
+    }
+}
+
+/// Sets a setting to one of its `options` and saves.
+pub fn choose(choice: Choice, value: &str, c: &mut Config) -> Option<Redo> {
+    let before = c.clone();
+    let number = value.parse::<f32>().ok();
+    match choice {
+        Choice::Typing => c.standard = value == "Standard",
+        Choice::Theme => c.theme = value.to_string(),
+        Choice::Font => {
+            font_index(value)?;
+            c.font = None;
+            c.typeface = value.to_string();
+        }
+        Choice::Size => c.font_size = number?.clamp(12.0, 40.0),
+        Choice::Spacing => c.line_spacing = number?.clamp(1.0, 2.5),
+        Choice::Width => c.width = number?.clamp(400.0, 1400.0),
     }
     saved(before, c)
 }
@@ -183,7 +237,7 @@ fn saved(before: Config, c: &Config) -> Option<Redo> {
         return None;
     }
     c.save();
-    Some(Redo { fonts: c.typeface != before.typeface || c.font != before.font, theme: c.theme != before.theme })
+    Some(Redo { fonts: c.typeface != before.typeface || c.font != before.font, theme: c.theme != before.theme, typing: c.standard != before.standard })
 }
 
 #[cfg(test)]
@@ -199,9 +253,9 @@ mod tests {
     #[test]
     fn steps_wrap_stop_and_reset() {
         let mut c = isolated();
-        assert_eq!(step(Choice::Theme, -1, &mut c), Some(Redo { fonts: false, theme: true }));
+        assert_eq!(step(Choice::Theme, -1, &mut c), Some(Redo { fonts: false, theme: true, ..Default::default() }));
         assert_eq!(c.theme, "Paper", "left from the first theme wraps to the last");
-        assert_eq!(step(Choice::Font, 1, &mut c), Some(Redo { fonts: true, theme: false }));
+        assert_eq!(step(Choice::Font, 1, &mut c), Some(Redo { fonts: true, theme: false, ..Default::default() }));
         assert_eq!(c.typeface, "Literata");
         step(Choice::Size, 1, &mut c);
         assert_eq!(c.font_size, DEFAULT_FONT_SIZE + 1.0);
@@ -222,6 +276,25 @@ mod tests {
         assert_eq!((c.theme.clone(), c.typeface.clone(), c.line_spacing), (d.theme, d.typeface, d.line_spacing));
         assert_eq!(c.device, "Laptop", "reset keeps the device name");
         assert_eq!(Config::load().line_spacing, DEFAULT_LINE_SPACING, "the choices were saved");
+    }
+
+    #[test]
+    fn dropdown_options_and_choosing() {
+        let mut c = isolated();
+        let (sizes, now) = options(Choice::Size, &c);
+        assert_eq!(sizes[now.unwrap()], "21");
+        assert_eq!(choose(Choice::Size, "28", &mut c), Some(Redo::default()));
+        assert_eq!(c.font_size, 28.0);
+        let (spacing, now) = options(Choice::Spacing, &c);
+        assert_eq!(spacing[now.unwrap()], "1.55");
+        c.width = 690.0; // a value between the steps is still shown, and chosen
+        let (widths, now) = options(Choice::Width, &c);
+        assert_eq!(widths[now.unwrap()], "690");
+        assert_eq!(choose(Choice::Font, "Lora", &mut c), Some(Redo { fonts: true, theme: false, ..Default::default() }));
+        assert_eq!(choose(Choice::Font, "Comic", &mut c), None);
+        assert_eq!(choose(Choice::Theme, "Forest", &mut c), Some(Redo { fonts: false, theme: true, ..Default::default() }));
+        let (themes, now) = options(Choice::Theme, &c);
+        assert_eq!(themes[now.unwrap()], "Forest");
     }
 
     #[test]

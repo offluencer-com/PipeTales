@@ -113,7 +113,7 @@ pub struct Config {
     pub font: Option<PathBuf>,
     /// Name of a built-in font (see `settings::FONTS`).
     pub typeface: String,
-    /// Colour theme (see `settings::THEMES`).
+    /// Colour theme: a built-in one or yours (see `themes.rs`).
     pub theme: String,
     /// Name of this computer, used in the book's history and daily logs.
     pub device: String,
@@ -123,6 +123,8 @@ pub struct Config {
     pub last_backup: Option<(i64, PathBuf)>,
     /// Distance between lines, as a multiple of the font size.
     pub line_spacing: f32,
+    /// Standard typing (like Word) instead of Vim keys.
+    pub standard: bool,
 }
 
 pub const DEFAULT_FONT_SIZE: f32 = 21.0;
@@ -141,11 +143,12 @@ impl Default for Config {
             width: DEFAULT_WIDTH,
             font: None,
             typeface: crate::settings::FONTS[0].name.to_string(),
-            theme: crate::settings::THEMES[0].name.to_string(),
+            theme: crate::view::theme::THEMES[0].name.to_string(),
             line_spacing: DEFAULT_LINE_SPACING,
             device: String::new(),
             backup: None,
             last_backup: None,
+            standard: false,
         }
     }
 }
@@ -211,8 +214,9 @@ impl Config {
                 "line_spacing" => c.line_spacing = value.parse().unwrap_or(DEFAULT_LINE_SPACING).clamp(1.0, 3.0),
                 "font" => c.font = path(),
                 "typeface" if crate::settings::font_index(value).is_some() => c.typeface = value.to_string(),
-                "theme" if crate::settings::theme_index(value).is_some() => c.theme = value.to_string(),
+                "theme" if crate::themes::find(value, &crate::themes::load()).is_some() => c.theme = value.to_string(),
                 "device" => c.device = value.to_string(),
+                "typing" => c.standard = value.eq_ignore_ascii_case("standard"),
                 "backup" => c.backup = path(),
                 "last_backup" => {
                     c.last_backup = value.split_once(' ').and_then(|(t, b)| Some((t.parse().ok()?, PathBuf::from(b))));
@@ -230,7 +234,7 @@ impl Config {
         let p = |p: &Option<PathBuf>| p.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
         format!(
             "# Vwriter settings (also changed from the Settings button in the tree)\nbook = {}\nfile = {}\nline = {}\n\
-             col = {}\ngoal = {}\ntheme = {}\ntypeface = {}\nfont_size = {}\nline_spacing = {}\nwidth = {}\n\
+             col = {}\ngoal = {}\n# vim or standard (like Word)\ntyping = {}\ntheme = {}\ntypeface = {}\nfont_size = {}\nline_spacing = {}\nwidth = {}\n\
              # font = /path/to/font.ttf  (empty = the typeface above)\nfont = {}\n\
              # this computer's name (shown in the history of a scene)\ndevice = {}\n\
              # the book is copied into this folder on every close and on Space b\nbackup = {}\nlast_backup = {}\n",
@@ -239,6 +243,7 @@ impl Config {
             self.line,
             self.col,
             self.goal,
+            if self.standard { "standard" } else { "vim" },
             self.theme,
             self.typeface,
             self.font_size,
@@ -366,6 +371,7 @@ mod tests {
             device: "Vidan PC".into(),
             backup: Some(PathBuf::from("/home/x/Proton Drive/Backup")),
             last_backup: Some((1_800_000_000, PathBuf::from("/home/x/Knjiga"))),
+            standard: true,
         };
         assert_eq!(Config::parse(&c.to_text()), c);
         assert_eq!(Config::parse("garbage\ngoal = x"), Config { device: computer_name(), ..Config::default() });

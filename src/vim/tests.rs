@@ -25,6 +25,13 @@ fn keys(s: &str) -> Vec<KeyPress> {
                     "Down" => KeyPress::plain(Key::Down),
                     "End" => KeyPress::plain(Key::End),
                     "Home" => KeyPress::plain(Key::Home),
+                    "S-Left" => KeyPress::shifted(Key::Left),
+                    "S-Right" => KeyPress::shifted(Key::Right),
+                    "S-End" => KeyPress::shifted(Key::End),
+                    "S-Home" => KeyPress::shifted(Key::Home),
+                    "C-S-z" => KeyPress::new(Key::Char('z'), true, true),
+                    "C-Left" => KeyPress::new(Key::Left, true, false),
+                    "C-S-Right" => KeyPress::new(Key::Right, true, true),
                     "lt" => KeyPress::ch('<'),
                     n if n.starts_with("C-") => KeyPress::ctrl(n.chars().nth(2).unwrap()),
                     other => panic!("unknown key <{other}>"),
@@ -336,4 +343,88 @@ fn mouse_and_ctrl_a_selection_copy_cut_paste() {
     let mut empty = Buffer::from_text("a\n\nb");
     vim.select_word(&mut empty, Pos::new(1, 0));
     vim.select_word(&mut empty, Pos::new(9, 9));
+}
+
+// ----------------------------------------------------------------------
+// Standard typing (like Word)
+// ----------------------------------------------------------------------
+
+fn std_run(text: &str, ks: &str) -> (Buffer, Vim, Vec<Action>) {
+    let mut buf = Buffer::from_text(text);
+    let mut vim = Vim::new();
+    vim.set_standard(true);
+    let mut actions = Vec::new();
+    for k in keys(ks) {
+        vim.handle_key(&mut buf, &mut OneRowPerLine, k, &mut actions);
+    }
+    (buf, vim, actions)
+}
+
+fn std_text(text: &str, ks: &str) -> String {
+    std_run(text, ks).0.to_text().trim_end_matches('\n').to_string()
+}
+
+#[test]
+fn standard_typing_needs_no_modes() {
+    // letters that are commands in Vim are just letters, Space is a space
+    assert_eq!(std_text("", "dd jj x u:w"), "dd jj x u:w");
+    assert_eq!(std_text("abc", "<End> i<BS><BS>"), "abc");
+    assert_eq!(std_text("ab", "<Right>-<Esc>X"), "a-Xb", "Esc keeps typing");
+    assert_eq!(std_text("", "a--b"), "a—b", "the long dash too");
+    let (_, vim, _) = std_run("", "");
+    assert!(!vim.is_idle(), "Space never starts a shortcut");
+    assert_eq!(vim.mode, Mode::Insert);
+}
+
+#[test]
+fn standard_selection_with_shift_replaces_and_deletes() {
+    assert_eq!(std_text("Vladis spava", "<S-Right><S-Right><S-Right><S-Right><S-Right><S-Right>Nikita"), "Nikita spava");
+    assert_eq!(std_text("Vladis spava", "<End><S-Left><S-Left><S-Left><S-Left><S-Left><BS>"), "Vladis ");
+    assert_eq!(std_text("one two", "<S-End><Del>"), "");
+    // ← and → first go to that end of the selection
+    let (buf, vim, _) = std_run("abcdef", "<Right><S-Right><S-Right><Left>");
+    assert_eq!((buf.cursor, vim.selection(&buf)), (Pos::new(0, 1), None));
+    // the selection as drawn is inclusive
+    let (buf, vim, _) = std_run("abcdef", "<S-Right><S-Right>");
+    assert_eq!(vim.selection(&buf), Some((Pos::new(0, 0), Pos::new(0, 1), false)));
+    // a word with Ctrl+Shift+→
+    assert_eq!(std_text("Vladis spava", "<C-S-Right>X"), "Xspava");
+    assert_eq!(std_text("Vladis spava", "<C-Left><End><C-Left>!"), "Vladis !spava");
+}
+
+#[test]
+fn standard_undo_is_word_by_word() {
+    assert_eq!(std_text("", "Kao krivac pred<C-z>"), "Kao krivac");
+    assert_eq!(std_text("", "Kao krivac pred<C-z><C-z>"), "Kao");
+    assert_eq!(std_text("", "Kao krivac<C-z><C-z><C-y>"), "Kao");
+    assert_eq!(std_text("", "Kao krivac<C-z><C-S-z>"), "Kao krivac", "Ctrl+Shift+Z is redo too");
+    // deleting is its own step
+    assert_eq!(std_text("", "Kao<BS><BS><C-z>"), "Kao");
+}
+
+#[test]
+fn standard_find_copy_cut_paste_and_mouse() {
+    let (buf, vim, _) = std_run("Vladis i Nikita\nNikita spava", "<C-f>Nik<CR>");
+    assert_eq!((buf.cursor, vim.mode), (Pos::new(0, 9), Mode::Insert), "after finding, typing goes on");
+    let (_, _, actions) = std_run("Vladis i Nikita", "<C-f>Radagast<CR>");
+    assert_eq!(actions, vec![Action::Message("not found: Radagast".into())]);
+
+    let mut buf = Buffer::from_text("Vladis spava");
+    let mut vim = Vim::new();
+    vim.set_standard(true);
+    let mut actions = Vec::new();
+    vim.select_word(&mut buf, Pos::new(0, 2));
+    vim.copy_selection(&mut buf, &mut actions);
+    assert_eq!(actions, vec![Action::Yank("Vladis".into())], "double click selects the whole word");
+    vim.cut_selection(&mut buf, &mut actions);
+    assert_eq!(buf.to_text(), " spava\n");
+    vim.select_all(&mut buf);
+    vim.paste_text(&mut buf, "Nikita");
+    assert_eq!(buf.to_text(), "Nikita\n", "pasting replaces the selection");
+    vim.click(&mut buf, Pos::new(0, 6));
+    vim.handle_key(&mut buf, &mut OneRowPerLine, KeyPress::ch('!'), &mut actions);
+    assert_eq!(buf.to_text(), "Nikita!\n", "a click puts the cursor after the last letter too");
+    // back to Vim: Normal mode again
+    vim.set_standard(false);
+    assert!(vim.is_idle());
 }

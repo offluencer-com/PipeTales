@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4b2d1b"/>
+      <stop offset="1" stop-color="#2b170c"/>
+    </linearGradient>
+    <linearGradient id="pipe" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fbf5ea"/>
+      <stop offset="1" stop-color="#e2d0b2"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg)"/>
+  <!-- smoke -->
+  <path d="M180 88 C166 74 196 64 182 48 C172 38 188 30 184 20" fill="none" stroke="#f3e9d8" stroke-opacity="0.5" stroke-width="7" stroke-linecap="round"/>
+  <!-- stem and shank: thick at the bowl, thin at the mouthpiece, bent -->
+  <path d="M160 158 C130 160 104 156 82 142 C70 134 60 126 48 124 L42 124 C38 124 38 132 42 133 L48 134 C60 136 70 146 84 158 C106 176 134 184 166 184 Z" fill="url(#pipe)"/>
+  <!-- bowl: wider at the rim, round at the bottom -->
+  <path d="M150 100 L214 100 C216 128 214 160 204 182 C194 204 166 206 156 186 C146 166 146 130 150 100 Z" fill="url(#pipe)"/>
+  <!-- the opening -->
+  <ellipse cx="182" cy="101" rx="29" ry="6.5" fill="#2b170c"/>
+  <!-- a band where the stem meets the shank -->
+  <path d="M84 142 C90 150 94 156 92 164" fill="none" stroke="#2b170c" stroke-opacity="0.55" stroke-width="3"/>
+</svg>

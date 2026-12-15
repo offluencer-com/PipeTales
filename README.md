@@ -1,4 +1,6 @@
-# Vwriter
+# pipeTales
+
+<img src="assets/icon.png" width="96" align="right" alt="pipeTales icon: a white pipe on dark brown">
 
 A minimal, fast app for writing novels, with Vim keys. Runs on Linux and Windows.
 
@@ -8,26 +10,33 @@ the book into a beautifully typeset PDF through LaTeX: drop caps, ornamental sce
 breaks, EB Garamond. LaTeX is built in, so there is nothing else to install.
 
 Written in Rust ([egui](https://github.com/emilk/egui), OpenGL). It ships as a single
-~7 MB executable, uses 0% CPU while you are not typing, and the app itself takes
-about 20 MB of memory (plus the graphics driver's shared libraries).
+~10 MB executable, uses 0% CPU while you are not typing, and the app itself takes
+about 18 MB of memory (plus the graphics driver's shared libraries).
 
 ## Download
 
 Grab the latest build from [Releases](https://github.com/offluencer-com/vwriter/releases):
 
-- **Windows:** `vwriter-windows-x86_64.exe`. No installer, just run it. The exe is not
+- **Windows:** `pipetales-windows-x86_64.exe`. No installer, just run it. The exe is not
   code-signed, so on first launch Windows may show *"Windows protected your PC"*:
   click **More info → Run anyway**.
-- **Linux:** `vwriter-linux-x86_64`. Make it executable (`chmod +x`) and put it somewhere
-  in your `PATH`, e.g. `~/.local/bin/vwriter`. `vwriter.desktop` in this repo adds it
+- **Linux:** `pipetales-linux-x86_64`. Make it executable (`chmod +x`) and put it somewhere
+  in your `PATH`, e.g. `~/.local/bin/pipetales`. `pipetales.desktop` in this repo adds it
   to your app launcher (edit `Exec=` to the full path if your launcher does not see
-  `~/.local/bin`).
+  `~/.local/bin`); copy `assets/icon.png` to
+  `~/.local/share/icons/hicolor/256x256/apps/pipetales.png` for its icon.
+
+**Coming from Vwriter?** pipeTales is the same app with its final name. Vwriter 0.4
+and later find it with their **update** button (the releases still carry the old
+file names for them). Your settings are copied once from the `vwriter` settings
+folder, and your books need no change: the hidden `.vwriter` folder inside a book
+keeps its name.
 
 ## Usage
 
 ```sh
-vwriter                        # last book (first run: ~/Documents/Vwriter/My Book)
-vwriter ~/Documents/MyNovel    # open or create a book in this folder
+pipetales                        # last book (first run: ~/Documents/pipeTales/My Book)
+pipetales ~/Documents/MyNovel    # open or create a book in this folder
 ```
 
 `Space o` (or the book menu › Open another book) opens the system's folder window:
@@ -47,8 +56,8 @@ is refused, so a wrong click never fills it with book folders.
 
 Under the side tree there are two buttons:
 
-- **update**: checks GitHub for a newer Vwriter. If there is one, the button turns
-  into *install vX.Y.Z*; click it again and Vwriter downloads the new version,
+- **update**: checks GitHub for a newer pipeTales. If there is one, the button turns
+  into *install vX.Y.Z*; click it again and pipeTales downloads the new version,
   replaces itself and restarts. Nothing is checked unless you click it.
 - **settings**: the Settings page (see below).
 
@@ -84,6 +93,12 @@ The order of chapters and scenes is the order in the side tree (move items with
 ## Writing
 
 - Every Enter starts a new paragraph; paragraphs are shown indented, like in a book.
+- **Alignment** (Settings › Page): Left, Center, or Justify, where both edges are
+  straight, like a printed book (short lines and the last line of a paragraph are
+  never stretched). The dedication is always centred.
+- A scene shows where it stands in the book: the first scene of a chapter has the
+  chapter's title above it, every other scene the scene-break ornament. (Only shown,
+  never written into the file.)
 - `--` turns into a long dialogue dash `—` as you type.
 - `*italic*` and `**bold**` become italic and bold in the PDF. In the editor
   they are already shown slanted and bold; the stars are hidden except on the
@@ -97,6 +112,29 @@ The order of chapters and scenes is the order in the side tree (move items with
 - Saving is automatic: under a second after you stop typing, when you switch files,
   when the window loses focus, and on exit. Files are written safely (to a temporary
   file, then swapped in), so a power cut can never leave half a file.
+
+### Focus
+
+- While you keep typing, after 15 seconds the tree and the word counter slowly fade
+  away; the text itself never moves. Move the mouse or press `Esc` (in Vim's Normal
+  mode) and everything comes back.
+- `F11` (or `Space z`) is full screen; pressed again, it goes back.
+
+### Find and replace
+
+- `Ctrl+F` (or `/` in Vim) finds in the open text, `Enter` goes to the next place.
+- `Space /` or `Ctrl+Shift+F` opens the **Find and replace** page; `Space r` or
+  `Ctrl+Shift+R` opens it in the *Replace with* field. Selected words become what is
+  looked for.
+- Choose **This file** or **Whole book** (scenes, worldbuilding, ideas), and
+  **Match case** and **Whole word** (so "pas" does not find "pasti"). Serbian and
+  Russian letters work both ways (š finds Š).
+- Every place is listed under its file, with the words around it. `↑ ↓` choose,
+  `Enter` (or a click) opens the place in the text.
+- `Tab` goes to *Replace with*: there `Enter` (or **Replace**) changes the chosen
+  place, `Ctrl+Enter` (or **Replace all**) changes every place, in every file.
+  **Undo** brings all the files back at once; the old text is also kept in each
+  file's history.
 
 ### Copy and paste
 
@@ -114,8 +152,8 @@ you reach it.
 
 Your text is protected in two ways, without you doing anything.
 
-**History.** Vwriter keeps earlier versions of every file: when you stop writing
-for 2 minutes, when you open another file and when you close Vwriter. `Space h`
+**History.** pipeTales keeps earlier versions of every file: when you stop writing
+for 2 minutes, when you open another file and when you close the app. `Space h`
 shows the history of the open file: every version with its time and word count on
 the left, its text on the right. `j`/`k` choose a version, `Enter` (or the
 **restore this version** button) puts it back, `Esc` goes back to writing. Restoring
@@ -129,7 +167,7 @@ The history lives in the book (`.vwriter/history`), so it travels with the book.
 
 **Backup.** Choose a backup folder once (press `Space b`, or Settings › Backup &
 Sync › **Choose…**: your system's folder window opens): a USB disk, or the folder of Proton Drive, Dropbox or Google Drive, so the
-backup also goes to the cloud. Vwriter then copies the book there every time you
+backup also goes to the cloud. pipeTales then copies the book there every time you
 close it, and whenever you press `Space b` or click the small sign left of the word
 counter. Only changed files are copied. Nothing in the backup is ever deleted: a
 file you removed from the book moves to `.vwriter/removed` inside the backup.
@@ -172,6 +210,9 @@ can be changed in Settings › Keys.
 | | `Ctrl+H` / `Ctrl+L` | focus the tree / the text |
 | `Space s`, `S` in the tree | `Ctrl+,` | settings |
 | `Space Space` | `Ctrl+K` | command palette: find any command |
+| `Space /` | `Ctrl+Shift+F` | find in the book |
+| `Space r` | `Ctrl+Shift+R` | find and replace |
+| `Space z` | `F11` | full screen |
 | `U` in the tree | | update |
 
 When the tree is open but you are typing in the text, `Space e` moves to the tree;
@@ -224,6 +265,19 @@ Every shortcut can still be changed in Settings › Keys, in both ways of typing
 | `gg G R` | first / last / refresh |
 | `q`, `Space e` | close the tree |
 | `Esc` | back to the text, the tree stays open |
+
+### The tree with the mouse
+
+- **Right-click** a scene, a chapter or the empty space for a menu: New scene, New
+  chapter, Rename, Move up, Move down, History, Show in folder, Delete. Each shows
+  its key.
+- **Rename** happens right on the row; **New scene/chapter** gets its own row under
+  the one you clicked; **Delete** asks on the row itself, with **Delete** and
+  **Cancel** buttons (or `y` / `n`).
+- **Drag** a scene or a chapter to move it: a line shows where it will land. Drop a
+  scene on a chapter's name to put it first in that chapter. Chapters move only among
+  chapters, and a scene only into a chapter; `Esc` while dragging cancels. The PDF
+  follows the new order, and the history follows a moved scene.
 
 ## The side tree
 
@@ -298,18 +352,18 @@ a picture line you see and edit its text; otherwise you see the picture.
 
 ## PDF / LaTeX
 
-Nothing to install. If your computer already has LaTeX (TeX Live, MiKTeX), Vwriter
-uses it: pdflatex first, then lualatex, then xelatex. If it has none, Vwriter uses
+Nothing to install. If your computer already has LaTeX (TeX Live, MiKTeX), pipeTales
+uses it: pdflatex first, then lualatex, then xelatex. If it has none, pipeTales uses
 its own LaTeX, [Tectonic](https://tectonic-typesetting.github.io): on the first PDF it
 downloads Tectonic once (about 15 MB) and the LaTeX packages the book needs. This
 first build needs internet and takes a few minutes; after that it works offline.
-Tectonic is kept in the Vwriter settings folder.
+Tectonic is kept in the pipeTales settings folder.
 
 If you prefer a full LaTeX on Arch Linux: `texlive-basic texlive-latexextra
 texlive-pictures texlive-fontsextra` (plus `texlive-binextra` for latexmk).
 
 The PDF design lives in `<book>/.vwriter/template.tex`, created on the first build.
-Change it freely: Vwriter only fills in the title, author, date and text at the
+Change it freely: pipeTales only fills in the title, author, date and text at the
 marked placeholders.
 
 ## Settings
@@ -331,7 +385,7 @@ step at a time.
   EB Garamond (default), Literata, PT Serif, Old Standard, Spectral, Lora, PT Sans,
   IBM Plex Mono. Only the chosen font is loaded, so they cost no speed or memory.
 - **Font size** (default 21), **line spacing** (default 1.55), **text width**
-  (default 680).
+  (default 680), **alignment** (Left, Center, Justify).
 - **Your own themes:** open the theme list and choose **+ New theme…**. A theme is
   four colours: *background*, *tree* (the side panel), *text* and *accent* (titles,
   cursor). Pick each one on the colour wheel, with the *Hue*, *Saturation* and
@@ -361,8 +415,8 @@ press the new shortcut: `Space` and one to three letters followed by `Enter`, or
 removes them. Keys used for writing (`Ctrl+C`, `Ctrl+V`, `Ctrl+Z`…) cannot be taken.
 Your shortcuts are kept in `keys.txt` next to the settings file.
 
-Everything is stored in `~/.config/vwriter/config.txt` (Windows:
-`%APPDATA%\vwriter\config.txt`), which also holds the daily `goal` and `font`: a path
+Everything is stored in `~/.config/pipetales/config.txt` (Windows:
+`%APPDATA%\pipetales\config.txt`), which also holds the daily `goal` and `font`: a path
 to your own .ttf/.otf font, used instead of the built-in ones.
 
 `Ctrl +` / `Ctrl -` zoom everything.
@@ -370,7 +424,7 @@ to your own .ttf/.otf font, used instead of the built-in ones.
 ## Building from source
 
 ```sh
-cargo build --release            # Linux: target/release/vwriter
+cargo build --release            # Linux: target/release/pipetales
 cargo test                       # tests (the real PDF test needs pdflatex)
 ./build-windows.sh               # Windows .exe from Linux (needs rustup + cargo-xwin)
 ```
@@ -381,5 +435,6 @@ hand: Actions → build → Run workflow.
 
 ## License
 
-MIT. The bundled fonts are under the SIL Open Font License
+MIT. The icon (`assets/icon.svg`) is part of the app, under the same license.
+The bundled fonts are under the SIL Open Font License
 (`assets/fonts/OFL.txt`, copyright notices in `assets/fonts/COPYRIGHTS.txt`).

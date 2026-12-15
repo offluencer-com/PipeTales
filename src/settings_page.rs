@@ -54,7 +54,7 @@ enum Row {
 fn rows(section: Section) -> Vec<Row> {
     match section {
         Section::Page => {
-            let mut v: Vec<Row> = [Choice::Theme, Choice::Font, Choice::Size, Choice::Spacing, Choice::Width].map(Row::Choice).into();
+            let mut v: Vec<Row> = [Choice::Theme, Choice::Font, Choice::Size, Choice::Spacing, Choice::Width, Choice::Align].map(Row::Choice).into();
             v.push(Row::ResetPage);
             v
         }
@@ -1102,7 +1102,7 @@ fn arrow(painter: &Painter, c: Pos2, right: bool, color: egui::Color32) {
     painter.line_segment([pos2(c.x + b, c.y), pos2(c.x + a, c.y + 5.0)], Stroke::new(1.5, color));
 }
 
-fn arrow_left(painter: &Painter, c: Pos2, color: egui::Color32) {
+pub fn arrow_left(painter: &Painter, c: Pos2, color: egui::Color32) {
     let s = Stroke::new(1.8, color);
     painter.line_segment([pos2(c.x - 7.0, c.y), pos2(c.x + 7.0, c.y)], s);
     painter.line_segment([pos2(c.x - 7.0, c.y), pos2(c.x - 1.5, c.y - 5.5)], s);

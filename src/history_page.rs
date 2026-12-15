@@ -215,7 +215,7 @@ impl HistoryView {
         // the chosen version's text
         let right = Rect::from_min_max(pos2(list.right(), area.top()), area.max);
         let Some(v) = self.versions.get(self.selected).cloned() else {
-            let msg = "No versions yet.\n\nA version is saved when you stop writing for 2 minutes,\nopen another file or close Vwriter.";
+            let msg = "No versions yet.\n\nA version is saved when you stop writing for 2 minutes,\nopen another file or close the app.";
             let g = painter.layout(msg.into(), FontId::proportional(15.0), t.faint, right.width() - 60.0);
             painter.galley(right.center() - g.size() / 2.0, g, t.faint);
             return;

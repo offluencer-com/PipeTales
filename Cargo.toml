@@ -1,6 +1,6 @@
 [package]
-name = "vwriter"
-version = "0.5.1"
+name = "pipetales"
+version = "0.6.0"
 edition = "2024"
 description = "Minimal, fast, vim-style writing app for novels"
 license = "MIT"
@@ -13,6 +13,10 @@ rfd = "0.18.0"
 # zip files (export / import a book), both already used by the picture code
 miniz_oxide = "0.9"
 crc32fast = "1.5"
+
+# only for the icon of the Windows program file
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3

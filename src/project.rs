@@ -595,6 +595,38 @@ pub fn paste(book: &Book, path: &Path, dir: &Path, copy: bool) -> Result<PathBuf
     Ok(target)
 }
 
+/// Drag and drop: puts `path` into `dir` (its own folder or another one)
+/// just before the item now at `index` in that folder's order (`index` =
+/// the count puts it last). Returns where it is now.
+pub fn move_to(book: &Book, path: &Path, dir: &Path, index: usize) -> Result<PathBuf, String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let same = path.parent() == Some(dir);
+    if dir == book.root {
+        return Err("this cannot be moved there".into());
+    }
+    let before = names_in_order(dir);
+    // the name it goes before (found again after the move)
+    let anchor = before.get(index).filter(|n| **n != name).cloned();
+    let target = if same {
+        if book.is_protected(path) {
+            return Err("this cannot be moved".into());
+        }
+        path.to_path_buf()
+    } else {
+        paste(book, path, dir, false)?
+    };
+    let new_name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut names = names_in_order(dir);
+    names.retain(|n| *n != new_name);
+    let at = match &anchor {
+        Some(a) => names.iter().position(|n| n == a).unwrap_or(names.len()),
+        None => names.len(),
+    };
+    names.insert(at, new_name);
+    write_order(dir, &names).map_err(|e| e.to_string())?;
+    Ok(target)
+}
+
 fn move_path(from: &Path, to: &Path) -> Result<(), String> {
     if fs::rename(from, to).is_ok() {
         return Ok(());
@@ -651,6 +683,25 @@ pub fn is_image_file(path: &Path) -> bool {
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp")
 }
 
+/// What stands above a scene in the editor, like on a printed page: the
+/// chapter's title above its first scene, a scene break above the others.
+/// None for anything that is not a scene directly inside a chapter.
+pub fn scene_header(root: &Path, path: &Path) -> Option<SceneHeader> {
+    let chapter = path.parent()?;
+    if chapter.parent()? != root.join(CHAPTERS) || path.is_dir() {
+        return None;
+    }
+    let first = list_dir(chapter, false).into_iter().find(|e| !e.is_dir)?;
+    Some(if first.path == path { SceneHeader::Chapter(display_name(chapter, true)) } else { SceneHeader::Break })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SceneHeader {
+    /// The first scene: its chapter's name.
+    Chapter(String),
+    Break,
+}
+
 /// The book a folder chosen in the system's window belongs to: the folder
 /// itself, or a book above it (someone picked `chapters` or a chapter). An
 /// empty folder is a new book. Any other folder is refused, so a wrong click
@@ -692,6 +743,73 @@ mod tests {
 
     fn names(dir: &Path) -> Vec<String> {
         list_dir(dir, false).into_iter().map(|e| e.display_name()).collect()
+    }
+
+    #[test]
+    fn drag_and_drop_moves_scenes_and_chapters() {
+        let root = temp_dir("dragdrop");
+        let book = Book::open(&root).unwrap();
+        let chapters = root.join(CHAPTERS);
+        for (ch, scenes) in [("Prvo", vec!["A", "B", "C"]), ("Drugo", vec!["D"])] {
+            let dir = create(&book, &chapters, None, ch).unwrap();
+            for s in scenes {
+                create(&book, &dir, None, s).unwrap();
+            }
+        }
+        let (prvo, drugo) = (chapters.join("Prvo"), chapters.join("Drugo"));
+        // C before A, in the same chapter
+        let to = move_to(&book, &prvo.join("C.txt"), &prvo, 0).unwrap();
+        assert_eq!(to, prvo.join("C.txt"));
+        assert_eq!(names(&prvo), ["C", "A", "B"]);
+        // A to the end (index = count), and down by one place (after B)
+        move_to(&book, &prvo.join("A.txt"), &prvo, 3).unwrap();
+        assert_eq!(names(&prvo), ["C", "B", "A"]);
+        move_to(&book, &prvo.join("C.txt"), &prvo, 2).unwrap();
+        assert_eq!(names(&prvo), ["B", "C", "A"], "dropped before A = after B");
+        // B into the other chapter, before D: the text goes with it
+        fs::write(prvo.join("B.txt"), "tekst B").unwrap();
+        let to = move_to(&book, &prvo.join("B.txt"), &drugo, 0).unwrap();
+        assert_eq!(to, drugo.join("B.txt"));
+        assert_eq!(fs::read_to_string(&to).unwrap(), "tekst B");
+        assert_eq!(names(&prvo), ["C", "A"]);
+        assert_eq!(names(&drugo), ["B", "D"]);
+        // a whole chapter moves among chapters
+        move_to(&book, &drugo, &chapters, 0).unwrap();
+        assert_eq!(names(&chapters), ["Drugo", "Prvo"]);
+        // and the rules stay: no chapter inside a chapter, no scene loose in
+        // chapters/, no name taken twice, nothing above the book
+        assert!(move_to(&book, &prvo, &drugo, 0).is_err());
+        assert!(move_to(&book, &prvo.join("A.txt"), &chapters, 0).is_err());
+        create(&book, &drugo, None, "A").unwrap();
+        assert!(move_to(&book, &prvo.join("A.txt"), &drugo, 0).unwrap_err().contains("already exists"));
+        assert!(prvo.join("A.txt").exists(), "nothing lost when refused");
+        assert!(move_to(&book, &prvo, &root, 0).is_err());
+        assert!(move_to(&book, &chapters, &chapters, 0).is_err(), "chapters/ itself stays");
+    }
+
+    #[test]
+    fn a_scene_shows_its_chapter_title_or_a_break() {
+        let root = temp_dir("header");
+        let book = Book::open(&root).unwrap();
+        let ch = root.join(CHAPTERS).join("Polazak");
+        fs::create_dir_all(&ch).unwrap();
+        for f in ["Jutro.txt", "Put.txt", "Noć.txt"] {
+            fs::write(ch.join(f), "x").unwrap();
+        }
+        // the order is the tree's order (order file), not the alphabet
+        fs::write(ch.join(".order"), "Put.txt\nJutro.txt\nNoć.txt\n").unwrap();
+        let first = list_dir(&ch, false)[0].path.clone();
+        assert_eq!(scene_header(&root, &first), Some(SceneHeader::Chapter("Polazak".into())));
+        let other = list_dir(&ch, false)[1].path.clone();
+        assert_eq!(scene_header(&root, &other), Some(SceneHeader::Break));
+        // moving a scene to the top makes it the one with the title
+        move_in_order(&book, &other, -1).unwrap();
+        assert_eq!(scene_header(&root, &other), Some(SceneHeader::Chapter("Polazak".into())));
+        assert_eq!(scene_header(&root, &first), Some(SceneHeader::Break));
+        // not scenes: nothing above them
+        assert_eq!(scene_header(&root, &root.join(DEDICATION_FILE)), None);
+        assert_eq!(scene_header(&root, &root.join(IDEAS).join("x.txt")), None);
+        assert_eq!(scene_header(&root, &ch), None, "a folder");
     }
 
     #[test]

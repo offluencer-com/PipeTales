@@ -26,8 +26,9 @@ use crate::keys::{self, Cmd, Keymap, LeaderMatch};
 use crate::palette::{Popup, PopupResult};
 use crate::settings;
 use crate::settings_page::{Section, SettingsEvent, SettingsPage};
-use crate::stats::{self, Config, Daily, count_words};
-use crate::tree::{Tree, TreeEvent};
+use crate::stats::{self, Align, Config, Daily, count_words};
+use crate::tree::{Tree, TreeCmd, TreeEvent};
+use crate::find::{FindEvent, FindPage};
 use crate::update::{self, Updater};
 use crate::view::{self, Editor, Pictures, Placed, TextLayout, theme};
 use crate::vim::{Action, Key, KeyPress, Mode, Vim};
@@ -52,6 +53,7 @@ enum Page {
     Map(MapView),
     History(HistoryView),
     Settings(Box<SettingsPage>),
+    Find(Box<FindPage>),
 }
 
 /// A backup running in the background.
@@ -91,6 +93,14 @@ pub struct App {
     leader_since: Option<Instant>,
     pictures: Pictures,
     placed: Vec<Placed>,
+    /// The chapter title or scene break above the open scene.
+    header: Option<project::SceneHeader>,
+    /// Steady typing fades the tree and the counter away.
+    focus: crate::focus::Focus,
+    /// What was looked for last (the Find page starts with it).
+    last_find: String,
+    /// The texts before the last Replace, for its Undo.
+    find_undo: Option<Vec<(PathBuf, String)>>,
     counter_rect: Rect,
     tree_rect: Rect,
     /// The shortcuts (defaults + your changes).
@@ -221,6 +231,10 @@ impl App {
             leader_since: None,
             pictures: Pictures::default(),
             placed: Vec::new(),
+            header: None,
+            focus: Default::default(),
+            last_find: String::new(),
+            find_undo: None,
             counter_rect: Rect::NOTHING,
             tree_rect: Rect::NOTHING,
             keys: Keymap::load(),
@@ -309,6 +323,7 @@ impl App {
         self.file_mtime = mtime(path);
         self.file = Some(path.to_path_buf());
         self.config.file = self.file.clone();
+        self.header = project::scene_header(&self.book.root, path);
         // the text as it is now is the first version (for files written
         // before there was a history, or changed by another program)
         self.history_dirty = true;
@@ -319,7 +334,7 @@ impl App {
             Vec::new()
         };
         let name = project::display_name(path, false);
-        ctx.send_viewport_cmd(ViewportCommand::Title(format!("{name} — Vwriter")));
+        ctx.send_viewport_cmd(ViewportCommand::Title(format!("{name} — {}", crate::NAME)));
     }
 
     /// Keeps the open file's text as a new version, if it changed since
@@ -338,7 +353,7 @@ impl App {
 
     fn warn_if_newer_book(&mut self) {
         if self.book.needs_newer_app() {
-            self.say("this book was made by a newer Vwriter: please update before writing (ERROR)".into());
+            self.say(format!("this book was made by a newer {}: please update before writing (ERROR)", crate::NAME));
         }
     }
 
@@ -434,6 +449,7 @@ impl App {
 
     fn close_file(&mut self) {
         self.file = None;
+        self.header = None;
         self.buf = Buffer::new();
         self.vim.reset();
         self.config.file = None;
@@ -510,7 +526,7 @@ impl App {
                 self.recount_all();
                 self.daily = Daily::load(&self.book.root, &self.config.device, self.total_words());
                 self.config.save();
-                ctx.send_viewport_cmd(ViewportCommand::Title("Vwriter".into()));
+                ctx.send_viewport_cmd(ViewportCommand::Title(crate::NAME.into()));
                 self.read_book_info();
                 self.say(format!("book: {}", self.title));
                 self.warn_if_newer_book();
@@ -710,6 +726,15 @@ impl App {
     }
 
     fn on_key(&mut self, k: KeyPress, ctx: &egui::Context, layout: &mut TextLayout) {
+        // Esc brings the surroundings back (in Vim only a second Esc, the
+        // first one just leaves Insert mode)
+        if k.key == Key::Esc && (self.vim.standard || self.vim.mode == Mode::Normal) {
+            self.focus.wake();
+        }
+        // Esc while dragging in the tree: nothing moves
+        if k.key == Key::Esc && self.tree.cancel_drag() {
+            return;
+        }
         if let Some(popup) = self.popup.as_mut() {
             let result = popup.handle_key(k);
             return self.popup_result(result, ctx);
@@ -778,6 +803,10 @@ impl App {
                 let events = page.handle_key(k, &mut self.config, &mut self.keys);
                 return self.settings_events(events, ctx);
             }
+            Page::Find(page) => {
+                let events = page.handle_key(k);
+                return self.find_events(events, ctx);
+            }
             Page::Text => {}
         }
         let mut actions = Vec::new();
@@ -795,6 +824,19 @@ impl App {
     /// Runs a command from the registry (a shortcut, the palette or the menu).
     fn run_cmd(&mut self, cmd: Cmd, ctx: &egui::Context) {
         self.popup = None;
+        // any command but the writing ones shows the surroundings again
+        if !matches!(cmd, Cmd::Bold | Cmd::Italic | Cmd::Save) {
+            self.focus.wake();
+        }
+        // History from the tree's menu: of the scene right-clicked, not of
+        // the one that happens to be open
+        if cmd == Cmd::History
+            && self.tree.open
+            && self.tree.focused
+            && let Some(p) = self.tree.selected_path().filter(|p| p.is_file())
+        {
+            self.open_file(&p, ctx);
+        }
         if let Some(action) = cmd.action() {
             return self.run_action(action, ctx);
         }
@@ -806,6 +848,55 @@ impl App {
             Cmd::KeysSettings => self.show_settings(Section::Keys),
             Cmd::BackupSettings => self.show_settings(Section::Backup),
             Cmd::CheckUpdates => self.updater.press(ctx),
+            Cmd::NewScene | Cmd::NewChapter | Cmd::RenameItem | Cmd::MoveUp | Cmd::MoveDown | Cmd::DeleteItem => {
+                let tc = match cmd {
+                    Cmd::NewScene => TreeCmd::NewScene,
+                    Cmd::NewChapter => TreeCmd::NewChapter,
+                    Cmd::RenameItem => TreeCmd::Rename,
+                    Cmd::MoveUp => TreeCmd::MoveUp,
+                    Cmd::MoveDown => TreeCmd::MoveDown,
+                    _ => TreeCmd::Delete,
+                };
+                self.save();
+                // from the palette, outside the tree: the open scene
+                if !self.tree.focused
+                    && let Some(f) = self.file.clone()
+                {
+                    self.tree.reveal(&self.book, &f);
+                }
+                self.tree.open = true;
+                self.tree.focused = true;
+                let events = self.tree.command(&self.book, tc);
+                self.tree_events(events, ctx);
+            }
+            Cmd::RevealItem => {
+                let path = if self.tree.focused { self.tree.selected_path() } else { self.file.clone() };
+                if let Some(p) = path {
+                    // a file: its folder; a folder: itself
+                    let dir = if p.is_dir() { p } else { p.parent().map(Path::to_path_buf).unwrap_or(p) };
+                    #[cfg(debug_assertions)]
+                    if self.script.is_some() {
+                        return self.say(format!("(test: would show {})", dir.display()));
+                    }
+                    if let Err(e) = compile::open_with_system(&dir) {
+                        self.say(e);
+                    }
+                }
+            }
+            Cmd::Find | Cmd::Replace => {
+                // the selected words, else what was looked for last
+                let picked = self.vim.selected_text(&self.buf).filter(|s| !s.contains('\n') && !s.trim().is_empty());
+                let initial = picked.unwrap_or_else(|| self.last_find.clone());
+                let open = self.file.clone().map(|f| (f, self.buf.to_text()));
+                let mut page = FindPage::new(&self.book, open.as_ref().map(|(f, t)| (f.as_path(), t.clone())), cmd == Cmd::Replace, &initial);
+                page.can_undo = self.find_undo.is_some();
+                self.tree.focused = false;
+                self.page = Page::Find(Box::new(page));
+            }
+            Cmd::FullScreen => {
+                let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
+            }
             Cmd::Bold | Cmd::Italic => {
                 if !(self.editor_has_keys() && self.file.is_some()) {
                     return self.say("bold and italic are for the text: open a scene first".into());
@@ -974,6 +1065,7 @@ impl App {
             Page::Map(m) => m.is_idle(),
             Page::History(h) => h.is_idle(),
             Page::Settings(p) => p.is_idle(),
+            Page::Find(p) => p.is_idle(),
             Page::Text => self.file.is_none() || self.vim.is_idle(),
         }
     }
@@ -1287,7 +1379,7 @@ impl App {
             self.on_exit_save();
             match update::restart(&self.book.root) {
                 Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
-                Err(e) => self.say(format!("updated to {v}, restart Vwriter ({e})")),
+                Err(e) => self.say(format!("updated to {v}, restart {} ({e})", crate::NAME)),
             }
         }
     }
@@ -1391,10 +1483,146 @@ impl App {
                         self.close_file();
                     }
                 }
-                TreeEvent::Changed => self.recount_all(),
+                TreeEvent::Changed => {
+                    self.recount_all();
+                    // a scene moved to the top of its chapter gets the title
+                    self.header = self.file.as_ref().and_then(|f| project::scene_header(&self.book.root, f));
+                }
                 TreeEvent::Message(m) => self.say(m),
                 TreeEvent::Action(a) => self.run_action(a, ctx),
             }
+        }
+    }
+
+    fn find_events(&mut self, events: Vec<FindEvent>, ctx: &egui::Context) {
+        for ev in events {
+            match ev {
+                FindEvent::Close => {
+                    if let Page::Find(p) = &self.page {
+                        self.last_find = p.query().to_string();
+                    }
+                    self.page = Page::Text;
+                }
+                FindEvent::Open { path, line, start, end } => {
+                    if let Page::Find(p) = &self.page {
+                        self.last_find = p.query().to_string();
+                    }
+                    self.page = Page::Text;
+                    self.open_file(&path, ctx);
+                    if self.file.as_deref() == Some(path.as_path()) {
+                        self.vim.show_found(&mut self.buf, Pos::new(line, start), Pos::new(line, end));
+                    }
+                }
+                FindEvent::Write { changes } => {
+                    let mut undo = Vec::new();
+                    let (mut places, mut files) = (0, 0);
+                    for (path, new, n) in changes {
+                        let old = if self.file.as_deref() == Some(path.as_path()) {
+                            // the open file: one step back with u / Ctrl+Z too
+                            let old = self.buf.to_text();
+                            self.buf.checkpoint();
+                            self.buf.set_text(&new);
+                            old
+                        } else {
+                            let Ok(old) = fs::read_to_string(&path) else { continue };
+                            // the text as it was stays in the file's history
+                            if let Some(rel) = history::rel_path(&self.book.root, &path) {
+                                let _ = self.history.record(&rel, &old, history::now());
+                            }
+                            if let Err(e) = stats::write_atomic(&path, new.as_bytes()) {
+                                self.say(format!("ERROR while replacing in {}: {e}", path.display()));
+                                continue;
+                            }
+                            old
+                        };
+                        undo.push((path, old));
+                        places += n;
+                        files += 1;
+                    }
+                    self.save();
+                    self.recount_all();
+                    let s = |n: usize| if n == 1 { "" } else { "s" };
+                    self.say(format!("replaced {places} place{} in {files} file{} · Undo brings it back", s(places), s(files)));
+                    self.find_undo = Some(undo);
+                    self.reload_find();
+                }
+                FindEvent::Undo => {
+                    let Some(undo) = self.find_undo.take() else { continue };
+                    for (path, old) in undo {
+                        if self.file.as_deref() == Some(path.as_path()) {
+                            self.buf.checkpoint();
+                            self.buf.set_text(&old);
+                        } else if let Err(e) = stats::write_atomic(&path, old.as_bytes()) {
+                            self.say(format!("ERROR while undoing in {}: {e}", path.display()));
+                        }
+                    }
+                    self.save();
+                    self.recount_all();
+                    self.say("the replace was taken back".into());
+                    self.reload_find();
+                }
+            }
+        }
+    }
+
+    /// The Find page reads the files again (after a replace or its undo).
+    fn reload_find(&mut self) {
+        let open = self.file.clone().map(|f| (f, self.buf.to_text()));
+        let can_undo = self.find_undo.is_some();
+        if let Page::Find(p) = &mut self.page {
+            p.reload(&self.book, open.as_ref().map(|(f, t)| (f.as_path(), t.clone())));
+            p.can_undo = can_undo;
+        }
+    }
+
+    /// The mouse over the tree: drag to move, right-click for a menu.
+    fn tree_pointer(&mut self, pos: Pos2, pressed: bool, down: bool, secondary: bool, ctx: &egui::Context) {
+        let in_tree = self.tree.open && self.tree_rect.contains(pos) && self.popup.is_none();
+        if secondary && in_tree && !self.tree.title_rect.contains(pos) {
+            self.save();
+            self.tree.focused = true;
+            let list = match self.tree.select_at(pos).and(self.tree.selected_kind(&self.book)) {
+                // a scene
+                Some((true, _)) => vec![
+                    Some(Cmd::NewScene),
+                    None,
+                    Some(Cmd::RenameItem),
+                    Some(Cmd::MoveUp),
+                    Some(Cmd::MoveDown),
+                    None,
+                    Some(Cmd::RevealItem),
+                    Some(Cmd::History),
+                    None,
+                    Some(Cmd::DeleteItem),
+                ],
+                // a chapter
+                Some((_, true)) => vec![
+                    Some(Cmd::NewScene),
+                    Some(Cmd::NewChapter),
+                    None,
+                    Some(Cmd::RenameItem),
+                    Some(Cmd::MoveUp),
+                    Some(Cmd::MoveDown),
+                    None,
+                    Some(Cmd::RevealItem),
+                    None,
+                    Some(Cmd::DeleteItem),
+                ],
+                // ideas, worldbuild and the rest
+                Some(_) => vec![Some(Cmd::NewScene), None, Some(Cmd::RenameItem), Some(Cmd::RevealItem), None, Some(Cmd::DeleteItem)],
+                // empty space under the rows
+                None => vec![Some(Cmd::NewChapter)],
+            };
+            self.popup = Some(Popup::context(pos, list));
+            return;
+        }
+        if (pressed && in_tree) || self.tree.holding() {
+            let events = self.tree.pointer(&self.book, pos, pressed && in_tree, down);
+            self.tree_events(events, ctx);
+        }
+        if self.tree.dragging() {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            ctx.request_repaint();
         }
     }
 
@@ -1412,6 +1640,8 @@ impl App {
         } else if let Page::Map(m) = &mut self.page {
             m.paste(text);
         } else if let Page::Settings(p) = &mut self.page {
+            p.paste(text);
+        } else if let Page::Find(p) = &mut self.page {
             p.paste(text);
         } else if self.file.is_some() {
             self.vim.paste_text(&mut self.buf, text);
@@ -1439,6 +1669,8 @@ impl App {
         let (events, dropped) = ctx.input(|i| (i.events.clone(), i.raw.dropped_files.clone()));
         for e in events {
             match e {
+                Event::Key { key: egui::Key::F11, pressed: true, .. } => self.run_cmd(Cmd::FullScreen, ctx),
+                Event::PointerMoved(_) => self.focus.wake(),
                 Event::Key { key, pressed: true, modifiers, .. } => {
                     let ctrl = (modifiers.ctrl || modifiers.mac_cmd) && !modifiers.alt;
                     if ctrl && self.ctrl_shortcut(key, modifiers.shift, ctx) {
@@ -1488,6 +1720,8 @@ impl App {
                         h.wheel(pos, -px.y, editor_area);
                     } else if pointer_in_editor && let Page::Settings(p) = &mut self.page {
                         p.scroll_by(-px.y);
+                    } else if pointer_in_editor && let Page::Find(p) = &mut self.page {
+                        p.scroll_by(if px.y > 0.0 { -2 } else { 2 });
                     } else if pointer_in_editor && self.file.is_some() {
                         let lh = layout.line_height();
                         let dy = match unit {
@@ -1516,6 +1750,11 @@ impl App {
         });
         if clicked && let Some(pos) = pos {
             self.click(pos, double, ctx);
+        }
+        // the tree: dragging a scene or chapter, and the right-click menu
+        let secondary = ctx.input(|i| i.pointer.secondary_clicked());
+        if let Some(pos) = pos {
+            self.tree_pointer(pos, pressed, down, secondary, ctx);
         }
         // dragging on the colour wheel and sliders of a theme
         if let (Some(pos), Page::Settings(p)) = (pos, &mut self.page)
@@ -1620,6 +1859,10 @@ impl App {
                 let events = p.click(pos, &mut self.config, &mut self.keys);
                 return self.settings_events(events, ctx);
             }
+            Page::Find(p) => {
+                let events = p.click(pos);
+                return self.find_events(events, ctx);
+            }
             Page::Text => {}
         }
         if let Some((_, path)) = self.links.iter().find(|(r, _)| r.contains(pos)).cloned() {
@@ -1638,6 +1881,12 @@ impl App {
             self.seen_version = self.buf.version;
             self.last_change = Instant::now();
             self.history_dirty = true;
+            if matches!(self.page, Page::Text) && self.popup.is_none() {
+                self.focus.typed(self.last_change);
+            }
+        }
+        if self.focus.fading(Instant::now()) {
+            ctx.request_repaint();
         }
         // a pause in writing: keep a version
         if self.history_dirty && self.file.is_some() {
@@ -1710,6 +1959,20 @@ impl App {
                     self.click(pos2(x, y), false, ctx);
                     continue;
                 }
+                crate::script::Step::RightClick(x, y) => {
+                    self.tree_pointer(pos2(x, y), false, false, true, ctx);
+                    continue;
+                }
+                crate::script::Step::Drag([x1, y1, x2, y2], let_go) => {
+                    let (a, b) = (pos2(x1, y1), pos2(x2, y2));
+                    self.tree_pointer(a, true, true, false, ctx);
+                    self.tree_pointer(a.lerp(b, 0.5), false, true, false, ctx);
+                    self.tree_pointer(b, false, true, false, ctx);
+                    if let_go {
+                        self.tree_pointer(b, false, false, false, ctx);
+                    }
+                    continue;
+                }
                 crate::script::Step::Wait => continue,
             };
             let shortcut = k.ctrl
@@ -1771,6 +2034,10 @@ impl App {
             self.placed.clear();
             self.links.clear();
             h.draw(&painter, &self.history, area, self.config.font_size, self.config.width);
+        } else if let Page::Find(p) = &mut self.page {
+            self.placed.clear();
+            self.links.clear();
+            p.draw(&painter, area, &self.book.root);
         } else if let Page::Settings(p) = &mut self.page {
             self.placed.clear();
             self.links.clear();
@@ -1793,6 +2060,7 @@ impl App {
                 kind: self.kind,
                 appears: &self.appears,
                 links: Vec::new(),
+                header: self.header.as_ref(),
             };
             self.placed = editor.draw(&self.buf, self.vim.mode, selection, area);
             self.links = editor.links;
@@ -1847,8 +2115,21 @@ impl App {
         } else if let Some((msg, _)) = &self.message {
             let galley = painter.layout_no_wrap(msg.clone(), FontId::proportional(14.0), theme::t().faint);
             let r = Align2::LEFT_CENTER.anchor_size(left, galley.size());
+            // the message covers a page's own hint on that line
+            let strip = Rect::from_min_max(pos2(area.left(), r.top() - 6.0), pos2(self.backup_rect.left().min(self.counter_rect.left()) - 6.0, r.bottom() + 6.0));
+            painter.rect_filled(strip, 0.0, theme::t().bg);
             painter.rect_filled(r.expand2(vec2(10.0, 4.0)), 4.0, theme::t().bg);
             painter.galley(r.min, galley, theme::t().faint);
+        }
+
+        // focus: the tree and the counter fade into the page
+        let hide = self.focus.amount(Instant::now());
+        if hide > 0.0 && matches!(self.page, Page::Text) {
+            let veil = theme::t().bg.gamma_multiply(hide);
+            if self.tree.open {
+                painter.rect_filled(self.tree_rect, 0.0, veil);
+            }
+            painter.rect_filled(self.counter_rect.union(self.backup_rect).expand(8.0), 0.0, veil);
         }
 
         self.draw_which_key(&painter, area);
@@ -1953,7 +2234,7 @@ impl App {
             painter.line_segment([c + vec2(-5.0, 0.5), c + vec2(-1.5, 4.0)], stroke);
             painter.line_segment([c + vec2(-1.5, 4.0), c + vec2(5.5, -4.0)], stroke);
             let when = last.map(|t| history::when(t, history::now())).unwrap_or_else(|| "not yet".into());
-            format!("last backup: {when} · it runs when you close Vwriter · click to back up now")
+            format!("last backup: {when} · it runs when you close {} · click to back up now", crate::NAME)
         };
         if hot {
             let galley = painter.layout_no_wrap(tip, FontId::proportional(13.0), t.text);
@@ -1970,6 +2251,16 @@ impl App {
         self.config.line = self.buf.cursor.line;
         self.config.col = self.buf.cursor.col;
         self.config.save();
+    }
+}
+
+/// The dedication is always centred; character and other sheets keep their
+/// card layout; everything else follows Settings › Page › Alignment.
+fn text_align(kind: FileKind, chosen: Align) -> Align {
+    match kind {
+        FileKind::Dedication => Align::Center,
+        k if k.is_sheet() => Align::Left,
+        _ => chosen,
     }
 }
 
@@ -1999,7 +2290,7 @@ impl eframe::App for App {
             spacing: self.config.line_spacing,
             indent: self.kind == FileKind::Scene,
             fields: self.kind.is_sheet(),
-            center: self.kind == FileKind::Dedication,
+            align: text_align(self.kind, self.config.align),
             view_height: area.height(),
         };
 
@@ -2013,7 +2304,7 @@ impl eframe::App for App {
         layout.width = self.config.width.min(area.width() - 80.0).max(120.0);
         layout.indent = self.kind == FileKind::Scene;
         layout.fields = self.kind.is_sheet();
-        layout.center = self.kind == FileKind::Dedication;
+        layout.align = text_align(self.kind, self.config.align);
 
         self.timers(&ctx);
         self.draw(ui, full, area, &layout);

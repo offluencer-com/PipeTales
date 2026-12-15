@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use eframe::egui;
 
-use crate::stats::{self, Config, DEFAULT_FONT_SIZE, DEFAULT_LINE_SPACING, DEFAULT_WIDTH};
+use crate::stats::{self, Align, Config, DEFAULT_FONT_SIZE, DEFAULT_LINE_SPACING, DEFAULT_WIDTH};
 use crate::themes;
 use crate::view::theme::{self, THEMES};
 
@@ -82,6 +82,8 @@ pub enum Choice {
     Size,
     Spacing,
     Width,
+    /// Left, center or justify.
+    Align,
 }
 
 /// What a change needs redone.
@@ -103,6 +105,7 @@ pub fn describe(choice: Choice, c: &Config) -> (&'static str, String) {
         Choice::Size => ("Font size", format!("{}{}", c.font_size, default(c.font_size == DEFAULT_FONT_SIZE))),
         Choice::Spacing => ("Line spacing", format!("{:.2}{}", c.line_spacing, default(c.line_spacing == DEFAULT_LINE_SPACING))),
         Choice::Width => ("Text width", format!("{}{}", c.width, default(c.width == DEFAULT_WIDTH))),
+        Choice::Align => ("Alignment", format!("{}{}", c.align.name(), default(c.align == Align::Left))),
     }
 }
 
@@ -145,6 +148,10 @@ pub fn step(choice: Choice, step: i32, c: &mut Config) -> Option<Redo> {
         Choice::Width => {
             c.width = if step == 0 { DEFAULT_WIDTH } else { ((c.width / 20.0).round() * 20.0 + step as f32 * 20.0).clamp(400.0, 1400.0) };
         }
+        Choice::Align => {
+            let now = Align::ALL.iter().position(|a| *a == c.align).unwrap_or(0);
+            c.align = if step == 0 { Align::Left } else { Align::ALL[cycle(now, Align::ALL.len())] };
+        }
     }
     saved(before, c)
 }
@@ -174,6 +181,7 @@ pub fn options(choice: Choice, c: &Config) -> (Vec<String>, Option<usize>) {
         Choice::Size => numbers((12..=40).map(|v| v as f32).collect(), c.font_size, 0),
         Choice::Spacing => numbers((20..=50).map(|v| v as f32 / 20.0).collect(), c.line_spacing, 2),
         Choice::Width => numbers((10..=35).map(|v| v as f32 * 40.0).collect(), c.width, 0),
+        Choice::Align => (Align::ALL.iter().map(|a| a.name().to_string()).collect(), Align::ALL.iter().position(|a| *a == c.align)),
     }
 }
 
@@ -192,6 +200,7 @@ pub fn choose(choice: Choice, value: &str, c: &mut Config) -> Option<Redo> {
         Choice::Size => c.font_size = number?.clamp(12.0, 40.0),
         Choice::Spacing => c.line_spacing = number?.clamp(1.0, 2.5),
         Choice::Width => c.width = number?.clamp(400.0, 1400.0),
+        Choice::Align => c.align = Align::parse(value)?,
     }
     saved(before, c)
 }
@@ -207,6 +216,7 @@ pub fn reset_page(c: &mut Config) -> Option<Redo> {
     c.font_size = d.font_size;
     c.line_spacing = d.line_spacing;
     c.width = d.width;
+    c.align = d.align;
     saved(before, c)
 }
 
@@ -276,6 +286,25 @@ mod tests {
         assert_eq!((c.theme.clone(), c.typeface.clone(), c.line_spacing), (d.theme, d.typeface, d.line_spacing));
         assert_eq!(c.device, "Laptop", "reset keeps the device name");
         assert_eq!(Config::load().line_spacing, DEFAULT_LINE_SPACING, "the choices were saved");
+    }
+
+    #[test]
+    fn alignment_left_center_justify() {
+        let mut c = Config::default();
+        assert_eq!(describe(Choice::Align, &c).1, "Left  (default)");
+        assert_eq!(options(Choice::Align, &c), (vec!["Left".to_string(), "Center".into(), "Justify".into()], Some(0)));
+        let mut c2 = c.clone();
+        assert!(choose(Choice::Align, "Justify", &mut c2).is_some());
+        assert_eq!(c2.align, Align::Justify);
+        assert!(choose(Choice::Align, "Sideways", &mut c2).is_none(), "unknown value");
+        step(Choice::Align, 1, &mut c);
+        assert_eq!(c.align, Align::Center);
+        step(Choice::Align, -2, &mut c);
+        assert_eq!(c.align, Align::Justify, "wraps around");
+        step(Choice::Align, 0, &mut c);
+        assert_eq!(c.align, Align::Left, "back to default");
+        assert_eq!(Config::parse("align = JUSTIFY\n").align, Align::Justify);
+        assert_eq!(Config::parse("align = nonsense\n").align, Align::Left);
     }
 
     #[test]

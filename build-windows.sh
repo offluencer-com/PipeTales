@@ -8,5 +8,5 @@ set -e
 cd "$(dirname "$0")"
 PATH="$HOME/.cargo/bin:$PATH" cargo xwin build --release --target x86_64-pc-windows-msvc
 mkdir -p dist
-cp target/x86_64-pc-windows-msvc/release/vwriter.exe dist/vwriter.exe
-echo "dist/vwriter.exe"
+cp target/x86_64-pc-windows-msvc/release/pipetales.exe dist/pipetales.exe
+echo "dist/pipetales.exe"

@@ -20,7 +20,8 @@ use eframe::egui::{
 };
 
 use crate::buffer::{Buffer, Pos};
-use crate::project::FileKind;
+use crate::project::{FileKind, SceneHeader};
+use crate::stats::Align;
 use crate::compile::parse_image;
 use crate::vim::{Mode, Rows};
 
@@ -155,8 +156,8 @@ pub struct TextLayout {
     pub indent: bool,
     /// Highlight "Key:" at the start of lines (character / location sheets).
     pub fields: bool,
-    /// Center short paragraphs (the dedication).
-    pub center: bool,
+    /// Left, center or justify (the dedication is always centred).
+    pub align: Align,
     /// Height of the visible area, for Ctrl-d / Ctrl-u.
     pub view_height: f32,
 }
@@ -187,29 +188,33 @@ impl TextLayout {
 
     /// Like `galley`, for a narrower column.
     fn galley_w(&self, text: &str, width: f32) -> Arc<Galley> {
-        self.galley_full(text, width, true, None)
+        self.galley_full(text, width, true, None, Align::Left)
     }
 
     /// A paragraph away from the cursor: the stars of *italic* and **bold**
     /// almost vanish (they stay in the text, only drawn tiny and clear).
     fn galley_shown(&self, text: &str, cursor_here: bool) -> Arc<Galley> {
-        self.galley_full(text, self.width, cursor_here, None)
+        self.galley_full(text, self.width, cursor_here, None, self.align)
     }
 
     /// The bold words once more, drawn a hair to the right of the paragraph:
     /// that makes them heavier without loading a second font file.
     fn bold_overlay(&self, text: &str, cursor_here: bool) -> Option<Arc<Galley>> {
         let spans = crate::emphasis::spans(text);
-        spans.iter().any(|s| s.bold && !s.mark).then(|| self.galley_full(text, self.width, cursor_here, Some(&spans)))
+        spans.iter().any(|s| s.bold && !s.mark).then(|| self.galley_full(text, self.width, cursor_here, Some(&spans), self.align))
     }
 
     /// Lays out a paragraph. `bold_only`: draw only the bold words (see
     /// `bold_overlay`), with exactly the same layout.
-    fn galley_full(&self, text: &str, width: f32, show_marks: bool, bold_only: Option<&[crate::emphasis::Span]>) -> Arc<Galley> {
+    fn galley_full(&self, text: &str, width: f32, show_marks: bool, bold_only: Option<&[crate::emphasis::Span]>, align: Align) -> Arc<Galley> {
         let size = self.font_size;
         let spacing = self.spacing;
         let mut job = LayoutJob::default();
         job.wrap.max_width = width;
+        // centred rows sit around x = 0 (see `Editor::draw`)
+        if align == Align::Center {
+            job.halign = egui::Align::Center;
+        }
         let fmt = |size: f32, color: Color32| egui::TextFormat {
             font_id: FontId::proportional(size),
             color,
@@ -235,7 +240,7 @@ impl TextLayout {
             job.append(&text[..colon], 0.0, fmt((size * 0.86).round(), theme::t().faint));
             job.append(&text[colon..], 0.0, fmt(size, theme::t().text));
         } else {
-            let indent = if self.indent && !text.is_empty() { size * 1.5 } else { 0.0 };
+            let indent = if self.indent && !text.is_empty() && align != Align::Center { size * 1.5 } else { 0.0 };
             let owned;
             let spans = match bold_only {
                 Some(s) => s,
@@ -283,6 +288,16 @@ impl TextLayout {
                     job.append(piece, if n == 0 { indent } else { 0.0 }, f);
                 }
             }
+            if align == Align::Justify {
+                let plain = self.ctx.fonts_mut(|f| f.layout_job(job.clone()));
+                if let Some(wide) = justify(&job, &plain, width, size, |j| self.ctx.fonts_mut(|f| f.layout_job(j))) {
+                    let g = self.ctx.fonts_mut(|f| f.layout_job(wide));
+                    // the same rows, only wider spaces; else keep it plain
+                    let rows = |g: &Galley| g.rows.iter().map(|r| r.char_count_including_newline()).collect::<Vec<_>>();
+                    return if rows(&g) == rows(&plain) { g } else { plain };
+                }
+                return plain;
+            }
         }
         self.ctx.fonts_mut(|f| f.layout_job(job))
     }
@@ -316,6 +331,123 @@ impl TextLayout {
 }
 
 /// Length in bytes of "Role:" at the start of a sheet line, if there is one.
+/// Both edges straight: every row but the last gets its spare room spread
+/// over the spaces inside it. egui's own `justify` would drop the first-line
+/// indent, so this keeps the layout and only widens the spaces (the same
+/// text laid out again, with extra letter spacing on those spaces).
+/// `layout` lays out a job (egui keeps the results between frames).
+/// The widest gap justify may make between two words; a row that would
+/// need more stays as it is (a short row looks better than a hole).
+pub fn max_gap(width: f32, font_size: f32) -> f32 {
+    (width * 0.08).min(font_size * 1.2)
+}
+
+fn justify(job: &LayoutJob, g: &Galley, width: f32, font_size: f32, layout: impl Fn(LayoutJob) -> Arc<Galley>) -> Option<LayoutJob> {
+    struct RowPlan {
+        first: usize,
+        /// the row's last letter (not a space)
+        end: usize,
+        spaces: Vec<usize>,
+        /// where the row's first glyph starts (the indent on the first row)
+        x0: f32,
+        each: f32,
+    }
+    if g.rows.len() < 2 {
+        return None;
+    }
+    // a pixel and a half short of the edge: letters snap to whole pixels,
+    // and a row a hair too wide would wrap differently
+    let target = width - 1.5;
+    let mut plans = Vec::new();
+    let mut trailing: Vec<(usize, f32)> = Vec::new();
+    let mut start = 0usize;
+    for (i, row) in g.rows.iter().enumerate() {
+        let n = usize::from(row.char_count_including_newline());
+        let glyphs = &row.glyphs;
+        let first = glyphs.iter().position(|gl| !gl.chr.is_whitespace());
+        let end = glyphs.iter().rposition(|gl| !gl.chr.is_whitespace());
+        if i + 1 < g.rows.len()
+            && let (Some(first), Some(end)) = (first, end)
+        {
+            let spaces: Vec<usize> = (first..end).filter(|&k| glyphs[k].chr == ' ').map(|k| start + k).collect();
+            let room = target - (row.pos.x + glyphs[end].max_x());
+            // a row cut short by a very long word stays as it is
+            if !spaces.is_empty() && room > 0.0 && room / (spaces.len() as f32) < max_gap(width, font_size) {
+                let each = room / spaces.len() as f32;
+                plans.push(RowPlan { first: start + first, end: start + end, spaces, x0: row.pos.x + glyphs[first].pos.x, each });
+                // egui counts the space a row breaks at: with the row now
+                // full it would push the last word down, so that space
+                // gives its own width back
+                trailing.extend((end + 1..glyphs.len()).map(|k| (start + k, -glyphs[k].advance_width)));
+            }
+        }
+        start += n;
+    }
+    if plans.is_empty() {
+        return None;
+    }
+    let extras = |plans: &[RowPlan]| {
+        let mut e: Vec<(usize, f32)> = plans.iter().flat_map(|p| p.spaces.iter().map(|&c| (c, p.each))).chain(trailing.iter().copied()).collect();
+        e.sort_by_key(|x| x.0);
+        e
+    };
+    // egui rounds at every piece of text: measure where each row really
+    // ends (all on one long line) and take the difference back
+    let mut long = spread(job, &extras(&plans));
+    long.wrap.max_width = f32::INFINITY;
+    let one = layout(long);
+    if let Some(line) = one.rows.first() {
+        let x = |c: usize| line.glyphs.get(c).map(|gl| gl.pos.x);
+        let x_end = |c: usize| line.glyphs.get(c).map(|gl| gl.max_x());
+        for p in &mut plans {
+            if let (Some(a), Some(b)) = (x(p.first), x_end(p.end)) {
+                let over = p.x0 + (b - a) - target;
+                p.each -= over / p.spaces.len() as f32;
+            }
+        }
+    }
+    Some(spread(job, &extras(&plans)))
+}
+
+/// The job with extra letter spacing before the given characters (each of
+/// them becomes a section of its own).
+fn spread(job: &LayoutJob, extra: &[(usize, f32)]) -> LayoutJob {
+    let text = &job.text;
+    let byte_of: Vec<usize> = text.char_indices().map(|(b, _)| b).chain([text.len()]).collect();
+    let mut wide = LayoutJob { text: text.clone(), sections: Vec::new(), ..job.clone() };
+    let mut e = extra.iter().copied().peekable();
+    for sec in &job.sections {
+        let (mut from, end) = (usize::from(sec.byte_range.start), usize::from(sec.byte_range.end));
+        let mut leading = sec.leading_space;
+        let mut push = |range: std::ops::Range<usize>, more: f32, leading: &mut f32| {
+            if range.is_empty() {
+                return;
+            }
+            let mut format = sec.format.clone();
+            format.extra_letter_spacing += more;
+            let mut section = egui::text::LayoutSection::new(range.start.into()..range.end.into(), format);
+            section.leading_space = *leading;
+            wide.sections.push(section);
+            *leading = 0.0;
+        };
+        while let Some(&(c, more)) = e.peek() {
+            let Some(&b) = byte_of.get(c) else { break };
+            if b >= end {
+                break;
+            }
+            e.next();
+            if b < from {
+                continue;
+            }
+            push(from..b, 0.0, &mut leading);
+            push(b..byte_of[c + 1], more, &mut leading);
+            from = byte_of[c + 1];
+        }
+        push(from..end, 0.0, &mut leading);
+    }
+    wide
+}
+
 fn field_key_len(text: &str) -> Option<usize> {
     let colon = text.find(':')?;
     let key = &text[..colon];
@@ -439,6 +571,9 @@ pub struct Placed {
     pub line: usize,
     pub rect: Rect,
     pub galley: Option<Arc<Galley>>,
+    /// Where the galley's (0, 0) is drawn: the rect's corner, or its middle
+    /// for centred text.
+    pub origin: Pos2,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -466,6 +601,8 @@ pub struct Editor<'a> {
     pub appears: &'a [(String, PathBuf)],
     /// Filled by `draw`: where the "appears in" scenes were drawn, for clicks.
     pub links: Vec<(Rect, PathBuf)>,
+    /// Above a scene: its chapter's title, or a scene break (only shown).
+    pub header: Option<&'a SceneHeader>,
 }
 
 /// One paragraph of a sheet, placed in sheet coordinates (x from the left
@@ -612,15 +749,20 @@ impl Editor<'_> {
             i += 1;
         }
 
+        // the chapter's title or a scene break above the first paragraph
+        if let (Some(header), Some((_, y0, _))) = (self.header, todo.iter().find(|t| t.0 == 0)) {
+            self.draw_header(header, left, *y0, area);
+        }
+
         for (line, y, block) in todo {
             let origin = pos2(left, y);
             match block {
                 Block::Text(g) => {
-                    let origin = if self.layout.center { pos2((left + (self.layout.width - g.size().x) / 2.0).round(), y) } else { origin };
+                    let rect = Rect::from_min_size(origin, vec2(self.layout.width, g.size().y));
+                    let origin = if self.layout.align == Align::Center { pos2((left + self.layout.width / 2.0).round(), y) } else { origin };
                     if let Some(sel) = selection {
                         self.draw_selection(buf, line, &g, origin, sel);
                     }
-                    let rect = Rect::from_min_size(origin, vec2(self.layout.width, g.size().y));
                     self.painter.galley(origin, g.clone(), theme::t().text);
                     if let Some(bold) = self.layout.bold_overlay(buf.line(line), line == cur.line) {
                         let dx = (self.layout.font_size / 36.0).max(0.45);
@@ -629,7 +771,7 @@ impl Editor<'_> {
                     if line == cur.line {
                         self.draw_cursor(buf, &g, origin, mode);
                     }
-                    placed.push(Placed { line, rect, galley: Some(g) });
+                    placed.push(Placed { line, rect, galley: Some(g), origin });
                 }
                 Block::Picture { style, path, size } => {
                     let x = match style {
@@ -638,7 +780,7 @@ impl Editor<'_> {
                     };
                     let rect = Rect::from_min_size(pos2(x, y + 8.0), size);
                     self.draw_picture(rect, style, path.as_deref());
-                    placed.push(Placed { line, rect: rect.expand2(vec2(0.0, 8.0)), galley: None });
+                    placed.push(Placed { line, rect: rect.expand2(vec2(0.0, 8.0)), galley: None, origin: rect.min });
                 }
             }
         }
@@ -835,7 +977,7 @@ impl Editor<'_> {
                 Block::Text(g) => {
                     let rect = Rect::from_min_size(at, vec2(g.size().x.max(40.0), g.size().y));
                     if !visible.intersects(rect) {
-                        placed.push(Placed { line: it.line, rect, galley: Some(g) });
+                        placed.push(Placed { line: it.line, rect, galley: Some(g), origin: rect.min });
                         continue;
                     }
                     if it.deco == Deco::Role
@@ -883,7 +1025,7 @@ impl Editor<'_> {
                     if it.line == cur.line {
                         self.draw_cursor(buf, &g, at, mode);
                     }
-                    placed.push(Placed { line: it.line, rect, galley: Some(g) });
+                    placed.push(Placed { line: it.line, rect, galley: Some(g), origin: rect.min });
                 }
                 Block::Picture { style, path, size } => {
                     let rect = Rect::from_min_size(at, size);
@@ -893,7 +1035,7 @@ impl Editor<'_> {
                     if visible.intersects(rect) {
                         self.draw_picture(rect, style, path.as_deref());
                     }
-                    placed.push(Placed { line: it.line, rect, galley: None });
+                    placed.push(Placed { line: it.line, rect, galley: None, origin: rect.min });
                 }
             }
         }
@@ -917,6 +1059,42 @@ impl Editor<'_> {
             }
         }
         placed
+    }
+
+    /// Above the first paragraph of a scene, like on a printed page: the
+    /// chapter's name, or a small ornament for the scenes after the first.
+    fn draw_header(&self, header: &SceneHeader, left: f32, y0: f32, area: Rect) {
+        let t = theme::t();
+        let size = self.layout.font_size;
+        let cx = (left + self.layout.width / 2.0).round();
+        match header {
+            SceneHeader::Chapter(name) => {
+                let bottom = y0 - size * 1.6;
+                let g = self.painter.layout(name.clone(), FontId::proportional((size * 1.7).round()), t.accent, self.layout.width);
+                let at = pos2(cx - g.size().x / 2.0, bottom - g.size().y);
+                if at.y + g.size().y > area.top() {
+                    self.painter.galley(at, g, t.accent);
+                }
+            }
+            SceneHeader::Break => {
+                let c = pos2(cx, (y0 - size * 1.4).round());
+                if c.y < area.top() {
+                    return;
+                }
+                let color = t.faint;
+                let d = (size * 0.22).max(3.0);
+                self.painter.add(egui::Shape::convex_polygon(
+                    vec![c + vec2(0.0, -d), c + vec2(d, 0.0), c + vec2(0.0, d), c + vec2(-d, 0.0)],
+                    t.accent.gamma_multiply(0.7),
+                    Stroke::NONE,
+                ));
+                let (near, far) = (size * 0.7, size * 2.6);
+                for side in [-1.0, 1.0] {
+                    self.painter.line_segment([c + vec2(side * near, 0.0), c + vec2(side * far, 0.0)], Stroke::new(1.0, color));
+                    self.painter.circle_filled(c + vec2(side * (far + 5.0), 0.0), 1.6, color);
+                }
+            }
+        }
     }
 
     fn draw_selection(&self, buf: &Buffer, line: usize, g: &Galley, origin: Pos2, sel: (Pos, Pos, bool)) {
@@ -1046,7 +1224,7 @@ pub fn hit_test(placed: &[Placed], pos: Pos2) -> Option<Pos> {
         .or_else(|| placed.iter().find(|p| p.rect.y_range().contains(pos.y) && p.rect.left() <= pos.x))
         .or_else(|| placed.iter().find(|p| p.rect.y_range().contains(pos.y)))?;
     let col = match &p.galley {
-        Some(g) => usize::from(g.cursor_from_pos(pos - p.rect.min).index),
+        Some(g) => usize::from(g.cursor_from_pos(pos - p.origin).index),
         None => 0,
     };
     Some(Pos::new(p.line, col))
@@ -1061,7 +1239,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::settings::apply_fonts(&ctx, &Config { typeface: font.into(), ..Config::default() });
         let out = ctx.run_ui(Default::default(), |_| {});
-        let l = TextLayout { ctx, width: 2000.0, font_size: 20.0, spacing: 1.5, indent: false, fields: false, center: false, view_height: 600.0 };
+        let l = TextLayout { ctx, width: 2000.0, font_size: 20.0, spacing: 1.5, indent: false, fields: false, align: Align::Left, view_height: 600.0 };
         (l, out)
     }
 
@@ -1073,6 +1251,113 @@ mod tests {
         let after = text.chars().position(|c| c == 'i').map(|_| text.rfind(" i ").unwrap() + 1).unwrap();
         let after = text[..after].chars().count();
         (x(word.0) - x(8), x(after) - x(word.1))
+    }
+
+    const LONG: &str = "Danas je poseban dan. Dok su Nikita i Radagast još spavali u svojim krevetima, Vladis je uranio da osedla konje — zapravo nije ni spavao od uzbudjenja. Na ulaznim vratima čiji drveni prag je bio zatrpan snjegom mogao se osjetiti miris dima i *mokre vune* Vladisovih **čarapa**.";
+
+    /// Left and right edge of every row of a paragraph.
+    fn edges(g: &Galley) -> Vec<(f32, f32)> {
+        g.rows
+            .iter()
+            .map(|r| {
+                let first = r.glyphs.iter().find(|gl| !gl.chr.is_whitespace()).map_or(0.0, |gl| gl.pos.x);
+                let last = r.glyphs.iter().rev().find(|gl| !gl.chr.is_whitespace()).map_or(0.0, |gl| gl.max_x());
+                (r.pos.x + first, r.pos.x + last)
+            })
+            .collect()
+    }
+
+    fn row_chars(g: &Galley) -> Vec<usize> {
+        g.rows.iter().map(|r| usize::from(r.char_count_including_newline())).collect()
+    }
+
+    #[test]
+    fn justify_makes_both_edges_straight_and_keeps_the_indent() {
+        for f in crate::settings::FONTS.iter() {
+            let (mut l, mut out) = layout(f.name);
+            l.width = 420.0;
+            l.indent = true;
+            let left = l.galley_shown(LONG, false);
+            l.align = Align::Justify;
+            let just = l.galley_shown(LONG, false);
+            assert!(just.rows.len() >= 3, "{}: a long paragraph", f.name);
+            assert_eq!(row_chars(&just), row_chars(&left), "{}: the same words on each row", f.name);
+            let e = edges(&just);
+            let indent = (l.font_size * 1.5).round();
+            assert!((e[0].0 - indent).abs() <= 1.0, "{}: the first row keeps its indent: {:?}", f.name, e[0]);
+            for (i, (a, b)) in e.iter().enumerate() {
+                if i + 1 < e.len() {
+                    // (a row with one gap and lots of room stays as it was:
+                    // a huge hole looks worse than a short row)
+                    let r = &left.rows[i];
+                    let inner = r.glyphs.iter().map(|gl| gl.chr).skip_while(|c| c.is_whitespace()).collect::<String>().trim_end().matches(' ').count();
+                    let room = l.width - edges(&left)[i].1;
+                    if inner == 0 || room / inner as f32 >= max_gap(l.width, l.font_size) {
+                        assert_eq!(e[i], edges(&left)[i], "{}: row {i} kept", f.name);
+                        continue;
+                    }
+                    assert!((b - l.width).abs() <= 3.0, "{}: row {i} ends at {b}, not at the edge", f.name);
+                    if i > 0 {
+                        assert!(a.abs() <= 1.0, "{}: row {i} starts at {a}", f.name);
+                    }
+                } else {
+                    // the last row stays as it is (like a book)
+                    let (p, q) = (e[i], edges(&left)[i]);
+                    assert!((p.0 - q.0).abs() <= 1.0 && (p.1 - q.1).abs() <= 1.0, "{}: the last row {p:?} vs {q:?}", f.name);
+                }
+            }
+            // the bold words drawn over it fall on the same places
+            let bold = l.bold_overlay(LONG, false).unwrap();
+            assert_eq!(row_chars(&bold), row_chars(&just));
+            let x = |g: &Galley, c: usize| g.pos_from_cursor(TextLayout::cc(c)).min.x;
+            let star = LONG.chars().count() - 4;
+            assert_eq!(x(&bold, star), x(&just, star), "{}", f.name);
+            // and every letter is right of the one before it on its row
+            let letters: Vec<usize> = LONG.chars().enumerate().filter(|(_, c)| c.is_alphanumeric()).map(|(i, _)| i).collect();
+            let y = |c: usize| just.pos_from_cursor(TextLayout::cc(c)).min.y;
+            for w in letters.windows(2) {
+                if y(w[0]) == y(w[1]) {
+                    assert!(x(&just, w[1]) > x(&just, w[0]), "{}: letters {} and {} overlap", f.name, w[0], w[1]);
+                }
+            }
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn short_paragraphs_and_headings_are_not_stretched() {
+        let (mut l, mut out) = layout("EB Garamond");
+        l.width = 420.0;
+        l.align = Align::Justify;
+        for text in ["— Starkelja još spava?", "# Polazak", ""] {
+            let a = l.galley_shown(text, false);
+            l.align = Align::Left;
+            let b = l.galley_shown(text, false);
+            l.align = Align::Justify;
+            assert_eq!(edges(&a), edges(&b), "{text}");
+        }
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn centred_rows_sit_in_the_middle_and_clicks_find_them() {
+        let (mut l, mut out) = layout("EB Garamond");
+        l.width = 420.0;
+        l.indent = true;
+        l.align = Align::Center;
+        let g = l.galley_shown(LONG, false);
+        for (a, b) in edges(&g) {
+            assert!((a + b).abs() <= 2.0, "row from {a} to {b} is not centred");
+        }
+        // a click on a word gives that word's place in the text
+        let origin = pos2(100.0 + 210.0, 50.0);
+        let placed = [Placed { line: 3, rect: Rect::from_min_size(pos2(100.0, 50.0), vec2(420.0, g.size().y)), galley: Some(g.clone()), origin }];
+        let col = 30;
+        let at = origin + g.pos_from_cursor(TextLayout::cc(col)).center().to_vec2() + vec2(0.5, 0.0);
+        let hit = hit_test(&placed, at).unwrap();
+        assert_eq!(hit.line, 3);
+        assert!(hit.col.abs_diff(col) <= 1, "clicked {col}, got {}", hit.col);
+        out.textures_delta.clear();
     }
 
     #[test]

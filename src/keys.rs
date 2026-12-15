@@ -21,6 +21,16 @@ use crate::vim::Action;
 /// A command of the app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cmd {
+    Find,
+    Replace,
+    NewScene,
+    NewChapter,
+    RenameItem,
+    MoveUp,
+    MoveDown,
+    RevealItem,
+    DeleteItem,
+    FullScreen,
     Bold,
     Italic,
     ToggleTree,
@@ -61,11 +71,14 @@ pub struct Info {
 
 /// All commands, in the order Settings shows them.
 pub const COMMANDS: &[Info] = &[
+    Info { cmd: Cmd::Find, id: "find", name: "Find in the book", group: "Writing", words: "search look for where word name", default: &["Space /", "Ctrl+Shift+F"] },
+    Info { cmd: Cmd::Replace, id: "replace", name: "Find and replace", group: "Writing", words: "replace change rename substitute swap every word", default: &["Space r", "Ctrl+Shift+R"] },
     Info { cmd: Cmd::Bold, id: "bold", name: "Bold", group: "Writing", words: "strong heavy emphasis format", default: &["Ctrl+B"] },
     Info { cmd: Cmd::Italic, id: "italic", name: "Italic", group: "Writing", words: "emphasis slanted cursive format kurziv", default: &["Ctrl+I"] },
     Info { cmd: Cmd::Save, id: "save", name: "Save", group: "Writing", words: "write", default: &["Space w", "Ctrl+S"] },
     Info { cmd: Cmd::Goal, id: "goal", name: "Daily goal", group: "Writing", words: "words target count", default: &["Space g", "Ctrl+G"] },
     Info { cmd: Cmd::History, id: "history", name: "History of this file", group: "Writing", words: "versions restore undo older scene", default: &["Space h", "Ctrl+Shift+H"] },
+    Info { cmd: Cmd::FullScreen, id: "full_screen", name: "Full screen (F11)", group: "Moving around", words: "fullscreen zen focus distraction free window maximize", default: &["Space z"] },
     Info { cmd: Cmd::ToggleTree, id: "tree", name: "Show or hide the tree", group: "Moving around", words: "files chapters scenes sidebar explorer", default: &["Space e", "Ctrl+E"] },
     Info { cmd: Cmd::FocusTree, id: "focus_tree", name: "Go to the tree", group: "Moving around", words: "files sidebar", default: &["Ctrl+H"] },
     Info { cmd: Cmd::FocusText, id: "focus_text", name: "Go to the text", group: "Moving around", words: "editor writing", default: &["Ctrl+L"] },
@@ -75,6 +88,13 @@ pub const COMMANDS: &[Info] = &[
     Info { cmd: Cmd::ViewPdf, id: "view_pdf", name: "Open the PDF", group: "Book", words: "show view read export", default: &["Space l v", "Ctrl+Shift+P"] },
     Info { cmd: Cmd::Backup, id: "backup", name: "Back up now", group: "Book", words: "backup copy save sync safety", default: &["Space b", "Ctrl+Shift+S"] },
     Info { cmd: Cmd::OpenBook, id: "open_book", name: "Open another book", group: "Book", words: "books new create switch project folder", default: &["Space o", "Ctrl+O"] },
+    Info { cmd: Cmd::NewScene, id: "new_scene", name: "New scene", group: "Book", words: "add create file write", default: &[] },
+    Info { cmd: Cmd::NewChapter, id: "new_chapter", name: "New chapter", group: "Book", words: "add create folder part", default: &[] },
+    Info { cmd: Cmd::RenameItem, id: "rename", name: "Rename", group: "Book", words: "name title change scene chapter", default: &[] },
+    Info { cmd: Cmd::MoveUp, id: "move_up", name: "Move up", group: "Book", words: "order earlier reorder scene chapter", default: &[] },
+    Info { cmd: Cmd::MoveDown, id: "move_down", name: "Move down", group: "Book", words: "order later reorder scene chapter", default: &[] },
+    Info { cmd: Cmd::RevealItem, id: "show_in_folder", name: "Show in folder", group: "Book", words: "file manager explorer finder open location", default: &[] },
+    Info { cmd: Cmd::DeleteItem, id: "delete", name: "Delete…", group: "Book", words: "remove trash scene chapter", default: &[] },
     Info { cmd: Cmd::ExportProject, id: "export_project", name: "Export project (.zip)…", group: "Book", words: "zip archive share send copy move", default: &[] },
     Info { cmd: Cmd::ImportProject, id: "import_project", name: "Import project (.zip)…", group: "Book", words: "zip archive unpack open receive", default: &[] },
     Info { cmd: Cmd::ShowFolder, id: "show_folder", name: "Show the book folder", group: "Book", words: "files explorer finder open location", default: &[] },
@@ -106,6 +126,18 @@ pub const MENU: &[Option<Cmd>] = &[
     Some(Cmd::CheckUpdates),
 ];
 
+/// The tree's own key for a command (shown in the right-click menu).
+pub fn tree_key(cmd: Cmd) -> Option<&'static str> {
+    Some(match cmd {
+        Cmd::NewScene | Cmd::NewChapter => "a",
+        Cmd::RenameItem => "r",
+        Cmd::MoveUp => "K",
+        Cmd::MoveDown => "J",
+        Cmd::DeleteItem => "d",
+        _ => return None,
+    })
+}
+
 pub fn info(cmd: Cmd) -> &'static Info {
     COMMANDS.iter().find(|i| i.cmd == cmd).expect("every command is in the list")
 }
@@ -129,7 +161,9 @@ impl Cmd {
             Cmd::OpenBook => Action::OpenBook,
             Cmd::Settings => Action::Settings,
             Cmd::Quit => Action::Quit,
-            Cmd::Bold | Cmd::Italic | Cmd::ShowFolder | Cmd::ExportProject | Cmd::ImportProject | Cmd::BackupSettings | Cmd::KeysSettings | Cmd::Palette | Cmd::CheckUpdates => return None,
+            Cmd::Find | Cmd::Replace => return None,
+            Cmd::NewScene | Cmd::NewChapter | Cmd::RenameItem | Cmd::MoveUp | Cmd::MoveDown | Cmd::RevealItem | Cmd::DeleteItem => return None,
+            Cmd::FullScreen | Cmd::Bold | Cmd::Italic | Cmd::ShowFolder | Cmd::ExportProject | Cmd::ImportProject | Cmd::BackupSettings | Cmd::KeysSettings | Cmd::Palette | Cmd::CheckUpdates => return None,
         })
     }
 }
@@ -274,7 +308,7 @@ impl Keymap {
     }
 
     pub fn to_text(&self) -> String {
-        let mut out = String::from("# Vwriter shortcuts that differ from the defaults (also changed in Settings › Keys)\n");
+        let mut out = String::from("# pipeTales shortcuts that differ from the defaults (also changed in Settings › Keys)\n");
         for (cmd, list) in &self.keys {
             let i = info(*cmd);
             if *list != defaults(i) {
@@ -529,7 +563,8 @@ mod tests {
         assert_eq!(k.leader("l"), LeaderMatch::Exact { cmd: Cmd::Compile, longer: true });
         assert_eq!(k.leader("lv"), LeaderMatch::Exact { cmd: Cmd::ViewPdf, longer: false });
         assert_eq!(k.leader("ll"), LeaderMatch::Exact { cmd: Cmd::Compile, longer: false });
-        assert_eq!(k.leader("z"), LeaderMatch::None);
+        assert_eq!(k.leader("y"), LeaderMatch::None);
+        assert_eq!(k.leader("z"), LeaderMatch::Exact { cmd: Cmd::FullScreen, longer: false });
         assert_eq!(k.ctrl(egui::Key::P, true), Some(Cmd::ViewPdf));
         assert_eq!(k.ctrl(egui::Key::Comma, false), Some(Cmd::Settings));
         assert_eq!(k.label(Cmd::Settings), "Space s · Ctrl+,");

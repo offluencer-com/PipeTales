@@ -103,7 +103,7 @@ pub fn read(zip: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         let data = match method {
             0 => body.to_vec(),
             8 => miniz_oxide::inflate::decompress_to_vec_with_limit(body, size).map_err(|_| bad())?,
-            _ => return Err(format!("“{name}” is packed in a way Vwriter cannot read; zip the folder again")),
+            _ => return Err(format!("“{name}” is packed in a way pipeTales cannot read; zip the folder again")),
         };
         if data.len() != size || crc32fast::hash(&data) != crc {
             return Err(format!("“{name}” is damaged in the zip"));

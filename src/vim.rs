@@ -658,6 +658,26 @@ impl Vim {
 
     /// Text pasted from the system clipboard (Ctrl+V).
     /// Mouse drag: select from `from` to `to` (Visual mode).
+    /// The selected words, if a part of one paragraph is selected.
+    pub fn selected_text(&self, buf: &Buffer) -> Option<String> {
+        let (a, b, linewise) = self.selection(buf)?;
+        if linewise || a.line != b.line {
+            return None;
+        }
+        Some(buf.text_range(a, Pos::new(b.line, b.col + 1)))
+    }
+
+    /// A place found with Find: Standard typing selects it (typing replaces
+    /// it); Vim puts the cursor on its first letter, in Normal mode.
+    pub fn show_found(&mut self, buf: &mut Buffer, a: Pos, b: Pos) {
+        if self.standard {
+            self.select(buf, a, b);
+        } else {
+            self.reset();
+            buf.cursor = buf.clamp(a, false);
+        }
+    }
+
     pub fn select(&mut self, buf: &mut Buffer, from: Pos, to: Pos) {
         self.pending.clear();
         self.want_x = None;

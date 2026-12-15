@@ -2,7 +2,10 @@
 //! saves a screenshot, so the real window can be checked automatically.
 //!
 //! VWRITER_TEST_KEYS="<Space>e jj<CR>"   keys in Vim notation; <Wait> pauses 0.8 s;
-//!                                       <Click 120 40> clicks at that point
+//!                                       <Click 120 40> clicks at that point,
+//!                                       <RClick 120 40> right-clicks,
+//!                                       <Drag 20 100 20 300> drags and lets go,
+//!                                       <DragHold …> drags and keeps holding
 //! VWRITER_TEST_SHOT=/path/shot.png      save a screenshot afterwards and quit
 
 use std::collections::VecDeque;
@@ -13,6 +16,9 @@ use crate::vim::{Key, KeyPress};
 pub enum Step {
     Key(KeyPress),
     Click(f32, f32),
+    RightClick(f32, f32),
+    /// from, to, and whether the button is let go at the end
+    Drag([f32; 4], bool),
     Wait,
 }
 
@@ -66,12 +72,18 @@ fn parse(s: &str) -> VecDeque<Step> {
                 "CR" => Some(KeyPress::plain(Key::Enter)),
                 "BS" => Some(KeyPress::plain(Key::Backspace)),
                 "Space" => Some(KeyPress::ch(' ')),
+                "Tab" => Some(KeyPress::plain(Key::Tab)),
                 "Up" => Some(KeyPress::plain(Key::Up)),
                 "Down" => Some(KeyPress::plain(Key::Down)),
-                n if n.starts_with("Click ") => {
-                    let xy: Vec<f32> = n[6..].split_whitespace().filter_map(|v| v.parse().ok()).collect();
-                    if let [x, y] = xy[..] {
-                        out.push_back(Step::Click(x, y));
+                n if n.starts_with("Click ") || n.starts_with("RClick ") || n.starts_with("Drag") => {
+                    let (word, rest) = n.split_once(' ').unwrap_or((n, ""));
+                    let v: Vec<f32> = rest.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+                    match (word, &v[..]) {
+                        ("Click", &[x, y]) => out.push_back(Step::Click(x, y)),
+                        ("RClick", &[x, y]) => out.push_back(Step::RightClick(x, y)),
+                        ("Drag", &[a, b, c, d]) => out.push_back(Step::Drag([a, b, c, d], true)),
+                        ("DragHold", &[a, b, c, d]) => out.push_back(Step::Drag([a, b, c, d], false)),
+                        _ => {}
                     }
                     i += len + 1;
                     continue;

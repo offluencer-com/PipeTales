@@ -1,8 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Vwriter
-Comment=Minimal writing app with Vim keys
-Exec=vwriter %f
-Terminal=false
-Categories=Office;TextEditor;
-StartupWMClass=vwriter

@@ -17,6 +17,11 @@
 //! | q, Space e     | close the tree                                 |
 //! | S / U          | settings / update (the buttons under the tree) |
 //! | Esc            | back to the text, tree stays open              |
+//!
+//! With the mouse: drag a scene or chapter to move it (a line shows where it
+//! lands; on a chapter's name it goes into that chapter; Esc cancels), and
+//! right-click for a menu (see `app.rs`, `TreeCmd`). Renaming, adding and the
+//! delete question happen right on the row, not at the bottom.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -40,6 +45,35 @@ pub enum TreeEvent {
     Action(Action),
     /// The map folder was opened: show the map page.
     OpenMap,
+}
+
+/// What the right-click menu and the palette can do to the selected row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TreeCmd {
+    NewScene,
+    NewChapter,
+    Rename,
+    MoveUp,
+    MoveDown,
+    Delete,
+}
+
+/// A row being dragged with the mouse.
+struct Drag {
+    item: usize,
+    start: eframe::egui::Pos2,
+    /// moved far enough to be a drag (not a click)
+    active: bool,
+    at: eframe::egui::Pos2,
+}
+
+/// Where a dragged row would land.
+#[derive(Clone, Debug, PartialEq)]
+enum Drop {
+    /// into this folder, before the item at this place of its order
+    At { dir: PathBuf, index: usize, line_y: f32, depth: usize },
+    /// onto a folder's name: into it, last
+    Into { dir: PathBuf, row: Rect },
 }
 
 enum PromptKind {
@@ -67,6 +101,9 @@ pub struct Tree {
     rows: Vec<(Rect, usize)>,
     /// The book's title from the last frame (a click opens the book menu).
     pub title_rect: Rect,
+    drag: Option<Drag>,
+    /// The two buttons of the delete question, from the last frame.
+    confirm_rects: (Rect, Rect),
 }
 
 /// Name of the small icon font (Lucide icons, ISC licence).
@@ -108,6 +145,8 @@ impl Tree {
             pending: String::new(),
             rows: Vec::new(),
             title_rect: Rect::NOTHING,
+            drag: None,
+            confirm_rects: (Rect::NOTHING, Rect::NOTHING),
         };
         for dir in [project::CHAPTERS, project::IDEAS, project::WORLDBUILD] {
             t.expanded.insert(book.root.join(dir));
@@ -191,6 +230,167 @@ impl Tree {
                 self.expanded.insert(to.join(rest));
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Mouse and menu
+    // ------------------------------------------------------------------
+
+    /// The row under the pointer, made the selected one (right-click).
+    pub fn select_at(&mut self, pos: eframe::egui::Pos2) -> Option<PathBuf> {
+        let &(_, i) = self.rows.iter().find(|(r, _)| r.contains(pos))?;
+        self.selected = i;
+        self.pending.clear();
+        self.prompt = None;
+        self.selected_path()
+    }
+
+    /// Is the selected row a scene, a chapter, or something else?
+    pub fn selected_kind(&self, book: &Book) -> Option<(bool, bool)> {
+        let e = &self.items.get(self.selected)?.entry;
+        let chapter = book.is_chapter(&e.path);
+        let scene = !e.is_dir && e.path.parent().is_some_and(|p| book.is_chapter(p));
+        Some((scene, chapter))
+    }
+
+    /// A right-click menu or palette command on the selected row.
+    pub fn command(&mut self, book: &Book, cmd: TreeCmd) -> Vec<TreeEvent> {
+        let sel = self.items.get(self.selected).map(|i| i.entry.clone());
+        let chapters = book.root.join(CHAPTERS);
+        match cmd {
+            TreeCmd::NewScene => {
+                let (dir, after) = match &sel {
+                    Some(e) if book.is_chapter(&e.path) => (e.path.clone(), None),
+                    Some(e) if e.path.parent().is_some_and(|p| book.is_chapter(p)) => {
+                        (e.path.parent().unwrap_or(&chapters).to_path_buf(), Some(e.file_name.clone()))
+                    }
+                    // not in the manuscript: a new file where the row is
+                    _ => return self.handle_key(book, KeyPress::ch('a')),
+                };
+                self.expanded.insert(dir.clone());
+                self.refresh(book);
+                self.prompt = Some((PromptKind::Add { dir, after }, LineInput::new("new scene:", "")));
+            }
+            TreeCmd::NewChapter => {
+                // after the chapter of the selected row (or last)
+                let after = sel.and_then(|e| e.path.ancestors().find(|p| p.parent() == Some(chapters.as_path())).map(|c| {
+                    c.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+                }));
+                self.prompt = Some((PromptKind::Add { dir: chapters, after }, LineInput::new("new chapter:", "")));
+            }
+            TreeCmd::Rename => return self.handle_key(book, KeyPress::ch('r')),
+            TreeCmd::Delete => return self.handle_key(book, KeyPress::ch('d')),
+            TreeCmd::MoveUp => return self.handle_key(book, KeyPress::ch('K')),
+            TreeCmd::MoveDown => return self.handle_key(book, KeyPress::ch('J')),
+        }
+        Vec::new()
+    }
+
+    /// The left button: pressed on a row starts a possible drag; moving
+    /// drags; letting go drops. Returns what changed (nothing for a click:
+    /// the app handles clicks).
+    pub fn pointer(&mut self, book: &Book, pos: eframe::egui::Pos2, pressed: bool, down: bool) -> Vec<TreeEvent> {
+        if pressed && self.prompt.is_none() {
+            self.drag = self.rows.iter().find(|(r, _)| r.contains(pos)).map(|&(_, item)| Drag { item, start: pos, active: false, at: pos });
+            return Vec::new();
+        }
+        let Some(drag) = self.drag.as_mut() else { return Vec::new() };
+        if down {
+            drag.at = pos;
+            if !drag.active && drag.start.distance(pos) > 6.0 {
+                let path = &self.items[drag.item].entry.path;
+                // the main folders and files of the book stay where they are
+                if book.is_protected(path) {
+                    self.drag = None;
+                    return Vec::new();
+                }
+                drag.active = true;
+            }
+            return Vec::new();
+        }
+        // let go
+        let Some(drag) = self.drag.take() else { return Vec::new() };
+        if !drag.active {
+            return Vec::new();
+        }
+        let Some(target) = self.drop_target(book, &drag) else { return Vec::new() };
+        let from = self.items[drag.item].entry.path.clone();
+        let (dir, index) = match target {
+            Drop::At { dir, index, .. } => (dir, index),
+            // onto a folder's name: first in it (where the eye is)
+            Drop::Into { dir, .. } => (dir, 0),
+        };
+        let mut ev = Vec::new();
+        match project::move_to(book, &from, &dir, index) {
+            Ok(to) => {
+                if to != from {
+                    self.rename_expanded(&from, &to);
+                    ev.push(TreeEvent::Moved { from, to: to.clone() });
+                }
+                self.expanded.insert(dir);
+                self.refresh(book);
+                self.select_path(&to);
+                ev.push(TreeEvent::Changed);
+            }
+            Err(e) => ev.push(TreeEvent::Message(e)),
+        }
+        ev
+    }
+
+    /// The button went down on a row (maybe the start of a drag).
+    pub fn holding(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// Dragging right now (the app keeps the mouse for the tree).
+    pub fn dragging(&self) -> bool {
+        self.drag.as_ref().is_some_and(|d| d.active)
+    }
+
+    /// Esc while dragging: nothing moves.
+    pub fn cancel_drag(&mut self) -> bool {
+        self.drag.take().is_some_and(|d| d.active)
+    }
+
+    /// Where the dragged row would land if let go now.
+    fn drop_target(&self, book: &Book, drag: &Drag) -> Option<Drop> {
+        let from = &self.items.get(drag.item)?.entry;
+        let &(row, i) = self.rows.iter().find(|(r, _)| r.y_range().contains(drag.at.y))?;
+        let over = &self.items[i];
+        if over.entry.path.starts_with(&from.path) {
+            return None; // onto itself or inside itself
+        }
+        let chapters = book.root.join(CHAPTERS);
+        let moving_scene = !from.is_dir;
+        // on the middle of a folder's name: into it (a scene onto a chapter)
+        let middle = (drag.at.y - row.top()) > row.height() * 0.3 && (drag.at.y - row.top()) < row.height() * 0.7;
+        if over.entry.is_dir && (middle || moving_scene && book.is_chapter(&over.entry.path)) {
+            let to = &over.entry.path;
+            // the same rules as cut and paste: chapters only among chapters,
+            // scenes never loose in chapters/, nothing into the book's root
+            let ok = *to != book.root
+                && !(from.is_dir && book.is_chapter(to))
+                && !(moving_scene && *to == chapters)
+                && (!book.is_chapter(&from.path) || *to == chapters);
+            if ok {
+                return Some(Drop::Into { dir: to.clone(), row });
+            }
+        }
+        // between rows: next to the row under the pointer, in its folder
+        let dir = over.entry.path.parent()?.to_path_buf();
+        if dir == book.root {
+            return None;
+        }
+        // chapters stay among chapters, scenes inside chapters
+        if book.is_chapter(&from.path) != (dir == chapters) {
+            return None;
+        }
+        let after = drag.at.y > row.center().y;
+        let names: Vec<String> = project::list_dir(&dir, false).into_iter().map(|e| e.file_name).collect();
+        let pos = names.iter().position(|n| *n == over.entry.file_name)?;
+        let index = if after { pos + 1 } else { pos };
+        let line_y = if after { row.bottom() } else { row.top() };
+        Some(Drop::At { dir, index, line_y, depth: over.depth })
     }
 
     // ------------------------------------------------------------------
@@ -294,7 +494,8 @@ impl Tree {
                         ev.push(TreeEvent::Message("this cannot be renamed".into()));
                     } else {
                         let name = e.display_name();
-                        self.prompt = Some((PromptKind::Rename(e.path), LineInput::new("new name:", &name)));
+                        // (typed right on the row, so no label is needed)
+                        self.prompt = Some((PromptKind::Rename(e.path), LineInput::new("", &name)));
                     }
                 }
             }
@@ -303,7 +504,7 @@ impl Tree {
                     if book.is_protected(&e.path) {
                         ev.push(TreeEvent::Message("this cannot be deleted".into()));
                     } else {
-                        let label = format!("delete '{}'? y/n", e.display_name());
+                        let label = "Delete?".to_string();
                         self.prompt = Some((PromptKind::Delete(e.path), LineInput::new(&label, "")));
                     }
                 }
@@ -416,7 +617,25 @@ impl Tree {
 
     /// A mouse click on a row: select it, and open the file / toggle the folder.
     pub fn click(&mut self, book: &Book, pos: eframe::egui::Pos2) -> Vec<TreeEvent> {
-        let Some(&(_, i)) = self.rows.iter().find(|(r, _)| r.contains(pos)) else { return Vec::new() };
+        // the two buttons of the delete question
+        if matches!(self.prompt, Some((PromptKind::Delete(_), _))) {
+            let (yes, no) = self.confirm_rects;
+            if yes.contains(pos) {
+                return self.handle_key(book, KeyPress::ch('y'));
+            }
+            if no.contains(pos) {
+                self.prompt = None;
+                return Vec::new();
+            }
+        }
+        // a click on the row being typed in keeps typing
+        if self.prompt.is_some() && self.rows.iter().any(|(r, i)| *i == self.selected && r.contains(pos)) {
+            return Vec::new();
+        }
+        let Some(&(_, i)) = self.rows.iter().find(|(r, _)| r.contains(pos)) else {
+            self.prompt = None;
+            return Vec::new();
+        };
         self.selected = i;
         self.pending.clear();
         self.prompt = None;
@@ -448,7 +667,11 @@ impl Tree {
         painter.with_clip_rect(rect).text(pos2(rect.left() + 16.0, sub_y), Align2::LEFT_CENTER, subtitle, FontId::proportional(12.5), t.faint);
         painter.line_segment([pos2(rect.left() + 16.0, sub_y + 16.0), pos2(rect.right() - 16.0, sub_y + 16.0)], Stroke::new(1.0, t.row));
         let top = sub_y + 26.0;
-        let prompt_h = if self.prompt.is_some() { 40.0 } else { 0.0 };
+        // (an "add" prompt is a row of its own, under the selected one)
+        // (an "add" prompt and the delete buttons take a row of their own)
+        let adding = matches!(self.prompt, Some((PromptKind::Add { .. }, _)));
+        let extra_row = adding || matches!(self.prompt, Some((PromptKind::Delete(_), _)));
+        let prompt_h = if extra_row { ROW_H } else { 0.0 };
         // the "worldcraft" line takes about one row
         let visible = (((rect.bottom() - prompt_h - top) / ROW_H).floor() as usize).saturating_sub(1).max(1);
         if self.selected < self.scroll {
@@ -467,6 +690,7 @@ impl Tree {
         let painter = &list;
         let mut extra = 0.0;
         let wb = book.root.join(project::WORLDBUILD);
+        self.confirm_rects = (Rect::NOTHING, Rect::NOTHING);
         for (row, idx) in (self.scroll..self.items.len()).take(visible + 1).enumerate() {
             let item = &self.items[idx];
             // a line between the manuscript and everything else
@@ -522,19 +746,269 @@ impl Tree {
                 tx += 22.0;
             }
             let max_w = rect.right() - tx - 10.0;
+            let on_row = idx == self.selected && self.prompt.as_ref().is_some_and(|(k, _)| !matches!(k, PromptKind::Add { .. }));
+            if on_row && let Some((kind, input)) = &self.prompt {
+                let field = Rect::from_min_max(pos2(tx - 5.0, y + 2.0), pos2(rect.right() - 8.0, y + ROW_H - 2.0));
+                if let PromptKind::Delete(_) = kind {
+                    // the name in red, and under it a row with the two buttons
+                    painter.rect_filled(row_rect.shrink2(vec2(6.0, 1.0)), 4.0, t.row);
+                    let q = painter.layout(name.clone(), font.clone(), crate::palette::DANGER, f32::INFINITY);
+                    painter.with_clip_rect(Rect::from_min_max(pos2(x, y), pos2(tx + max_w, y + ROW_H)))
+                        .galley(pos2(tx, cy - q.size().y / 2.0), q, crate::palette::DANGER);
+                    extra += ROW_H;
+                    let by = y + ROW_H + 2.0;
+                    let yes = Rect::from_min_size(pos2(tx - 4.0, by), vec2(64.0, ROW_H - 4.0));
+                    let no = Rect::from_min_size(pos2(yes.right() + 8.0, by), vec2(64.0, ROW_H - 4.0));
+                    let hover = painter.ctx().input(|i| i.pointer.hover_pos());
+                    for (r, label, color) in [(yes, "Delete", crate::palette::DANGER), (no, "Cancel", t.faint)] {
+                        let hot = hover.is_some_and(|p| r.contains(p));
+                        painter.rect(r, 4.0, if hot { t.row } else { t.panel }, Stroke::new(1.0, color.gamma_multiply(0.7)), eframe::egui::StrokeKind::Inside);
+                        painter.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.0), color);
+                    }
+                    if no.right() + 44.0 < rect.right() {
+                        painter.text(pos2(no.right() + 10.0, no.center().y), Align2::LEFT_CENTER, "y / n", FontId::proportional(12.0), t.faint);
+                    }
+                    self.confirm_rects = (yes, no);
+                } else {
+                    painter.rect(field, 4.0, t.bg, Stroke::new(1.0, t.accent.gamma_multiply(0.7)), eframe::egui::StrokeKind::Inside);
+                    input.draw_in(painter, field.shrink2(vec2(5.0, 0.0)), FONT);
+                }
+                continue;
+            }
             let galley = painter.layout(name, font.clone(), color, f32::INFINITY);
             let clipped = painter.with_clip_rect(Rect::from_min_max(pos2(x, y), pos2(tx + max_w, y + ROW_H)).intersect(painter.clip_rect()));
             clipped.galley(pos2(tx, cy - galley.size().y / 2.0), galley, color);
+            // a new chapter or scene is typed in a row of its own, under this one
+            if idx == self.selected
+                && let Some((PromptKind::Add { dir, .. }, input)) = &self.prompt
+            {
+                extra += ROW_H;
+                let inside = *dir == item.entry.path;
+                let nx = x + if inside { 16.0 } else { 0.0 } + 12.0;
+                let ny = y + ROW_H;
+                let field = Rect::from_min_max(pos2(nx - 5.0, ny + 2.0), pos2(rect.right() - 8.0, ny + ROW_H - 2.0));
+                painter.rect(field, 4.0, t.bg, Stroke::new(1.0, t.accent.gamma_multiply(0.7)), eframe::egui::StrokeKind::Inside);
+                input.draw_in(painter, field.shrink2(vec2(5.0, 0.0)), FONT);
+            }
+        }
+        // an "add" with nothing selected (an empty book): at the top
+        if adding && self.items.is_empty()
+            && let Some((_, input)) = &self.prompt
+        {
+            let field = Rect::from_min_max(pos2(rect.left() + 12.0, top + 2.0), pos2(rect.right() - 8.0, top + ROW_H - 2.0));
+            painter.rect(field, 4.0, t.bg, Stroke::new(1.0, t.accent.gamma_multiply(0.7)), eframe::egui::StrokeKind::Inside);
+            input.draw_in(painter, field.shrink2(vec2(5.0, 0.0)), FONT);
         }
 
-        if let Some((_, input)) = &self.prompt {
-            let y = rect.bottom() - prompt_h / 2.0;
-            // (drawn with the panel painter: the list painter would clip it away)
-            panel.line_segment(
-                [pos2(rect.left() + 10.0, rect.bottom() - prompt_h), pos2(rect.right() - 10.0, rect.bottom() - prompt_h)],
-                Stroke::new(1.0, theme::t().row),
-            );
-            input.draw(&panel.with_clip_rect(rect), pos2(rect.left() + 16.0, y), 14.5);
+        // dragging: where it would land, and its name under the pointer
+        if let Some(drag) = self.drag.as_ref().filter(|d| d.active) {
+            match self.drop_target(book, drag) {
+                Some(Drop::At { line_y, depth, .. }) => {
+                    let lx = rect.left() + 12.0 + depth as f32 * 16.0;
+                    painter.line_segment([pos2(lx, line_y), pos2(rect.right() - 12.0, line_y)], Stroke::new(2.0, t.accent));
+                    painter.circle_stroke(pos2(lx, line_y), 3.0, Stroke::new(1.5, t.accent));
+                }
+                Some(Drop::Into { row, .. }) => {
+                    painter.rect_stroke(row.shrink2(vec2(6.0, 1.0)), 4.0, Stroke::new(1.5, t.accent), eframe::egui::StrokeKind::Inside);
+                }
+                None => {}
+            }
+            let name = self.items[drag.item].entry.display_name();
+            let g = panel.layout_no_wrap(name, FontId::proportional(14.0), t.text);
+            let r = Rect::from_min_size(drag.at + vec2(14.0, 6.0), g.size()).expand2(vec2(8.0, 4.0));
+            panel.rect(r, 5.0, t.panel, Stroke::new(1.0, t.row.gamma_multiply(1.8)), eframe::egui::StrokeKind::Outside);
+            panel.galley(r.min + vec2(8.0, 4.0), g, t.text);
         }
+
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::tests_support::temp_dir;
+    use eframe::egui::{self, Pos2};
+    use std::fs;
+
+    const PANEL: Rect = Rect { min: pos2(0.0, 0.0), max: pos2(300.0, 900.0) };
+
+    /// A book with two chapters, and a tree that was drawn once (so it
+    /// knows where its rows are, as after a real frame).
+    fn setup(name: &str) -> (Book, Tree, egui::Context) {
+        let root = temp_dir(name);
+        let book = Book::open(&root).unwrap();
+        let chapters = root.join(CHAPTERS);
+        for (ch, scenes) in [("Prvo", ["A", "B", "C"]), ("Drugo", ["D", "E", "F"])] {
+            let dir = project::create(&book, &chapters, None, ch).unwrap();
+            for s in scenes {
+                project::create(&book, &dir, None, s).unwrap();
+            }
+        }
+        let mut tree = Tree::new(&book);
+        tree.expanded.insert(chapters.join("Prvo"));
+        tree.expanded.insert(chapters.join("Drugo"));
+        tree.refresh(&book);
+        let ctx = egui::Context::default();
+        draw(&mut tree, &book, &ctx);
+        (book, tree, ctx)
+    }
+
+    fn draw(tree: &mut Tree, book: &Book, ctx: &egui::Context) {
+        let mut out = ctx.run_ui(Default::default(), |ui| tree.draw(ui.painter(), PANEL, book, "Knjiga", "", None));
+        out.textures_delta.clear();
+    }
+
+    /// The middle of the row showing this name.
+    fn row(tree: &Tree, name: &str) -> Pos2 {
+        let &(r, _) = tree.rows.iter().find(|(_, i)| tree.items[*i].entry.display_name() == name).expect(name);
+        r.center()
+    }
+
+    fn order(book: &Book, ch: &str) -> Vec<String> {
+        project::list_dir(&book.root.join(CHAPTERS).join(ch), false).into_iter().map(|e| e.display_name()).collect()
+    }
+
+    fn typed(tree: &mut Tree, book: &Book, text: &str) -> Vec<TreeEvent> {
+        let mut ev = Vec::new();
+        for c in text.chars() {
+            ev.extend(tree.handle_key(book, KeyPress::ch(c)));
+        }
+        ev.extend(tree.handle_key(book, KeyPress::plain(Key::Enter)));
+        ev
+    }
+
+    #[test]
+    fn right_click_menu_new_scene_and_chapter() {
+        let (book, mut tree, ctx) = setup("tree-menu");
+        // right-click on B: B is selected and it is a scene
+        assert!(tree.select_at(row(&tree, "B")).is_some());
+        assert_eq!(tree.selected_kind(&book), Some((true, false)));
+        // New scene: typed on a row of its own, and it lands after B
+        tree.command(&book, TreeCmd::NewScene);
+        draw(&mut tree, &book, &ctx);
+        typed(&mut tree, &book, "Nova");
+        assert_eq!(order(&book, "Prvo"), ["A", "B", "Nova", "C"]);
+        assert!(tree.prompt.is_none());
+        // on a chapter: New scene goes into it, New chapter after it
+        tree.select_at(row(&tree, "Prvo"));
+        assert_eq!(tree.selected_kind(&book), Some((false, true)));
+        tree.command(&book, TreeCmd::NewScene);
+        typed(&mut tree, &book, "Prva");
+        assert_eq!(order(&book, "Prvo").last().unwrap(), "Prva");
+        draw(&mut tree, &book, &ctx);
+        tree.select_at(row(&tree, "Prvo"));
+        tree.command(&book, TreeCmd::NewChapter);
+        typed(&mut tree, &book, "Između");
+        let chapters: Vec<String> = project::list_dir(&book.root.join(CHAPTERS), false).into_iter().map(|e| e.display_name()).collect();
+        assert_eq!(chapters, ["Prvo", "Između", "Drugo"]);
+        // Esc cancels: nothing made
+        draw(&mut tree, &book, &ctx);
+        tree.select_at(row(&tree, "A"));
+        tree.command(&book, TreeCmd::NewScene);
+        tree.handle_key(&book, KeyPress::ch('x'));
+        tree.handle_key(&book, KeyPress::plain(Key::Esc));
+        assert!(!order(&book, "Prvo").contains(&"x".to_string()));
+    }
+
+    #[test]
+    fn rename_on_the_row_and_delete_with_buttons() {
+        let (book, mut tree, ctx) = setup("tree-rename");
+        tree.select_at(row(&tree, "C"));
+        tree.command(&book, TreeCmd::Rename);
+        // the old name is there to change; clicking the row keeps typing
+        for _ in 0.."C".len() {
+            tree.handle_key(&book, KeyPress::plain(Key::Backspace));
+        }
+        draw(&mut tree, &book, &ctx);
+        assert!(tree.click(&book, row(&tree, "C")).is_empty());
+        let ev = typed(&mut tree, &book, "Kraj");
+        assert!(ev.iter().any(|e| matches!(e, TreeEvent::Moved { .. })), "the history follows");
+        assert_eq!(order(&book, "Prvo"), ["A", "B", "Kraj"]);
+        // delete: Cancel keeps it, Delete moves it to the trash
+        draw(&mut tree, &book, &ctx);
+        tree.select_at(row(&tree, "A"));
+        tree.command(&book, TreeCmd::Delete);
+        draw(&mut tree, &book, &ctx);
+        let (_, no) = tree.confirm_rects;
+        assert!(no.width() > 0.0, "the buttons are drawn");
+        tree.click(&book, no.center());
+        assert_eq!(order(&book, "Prvo"), ["A", "B", "Kraj"]);
+        tree.select_at(row(&tree, "A"));
+        tree.command(&book, TreeCmd::Delete);
+        draw(&mut tree, &book, &ctx);
+        let (yes, _) = tree.confirm_rects;
+        let ev = tree.click(&book, yes.center());
+        assert!(ev.iter().any(|e| matches!(e, TreeEvent::Deleted(_))));
+        assert_eq!(order(&book, "Prvo"), ["B", "Kraj"]);
+        assert!(fs::read_dir(book.root.join(".vwriter/trash")).unwrap().next().is_some(), "can be brought back");
+        // and the keys still work: d then n keeps it
+        draw(&mut tree, &book, &ctx);
+        tree.select_at(row(&tree, "B"));
+        tree.handle_key(&book, KeyPress::ch('d'));
+        tree.handle_key(&book, KeyPress::ch('n'));
+        assert_eq!(order(&book, "Prvo"), ["B", "Kraj"]);
+    }
+
+    /// Press on one row, move, let go on a point.
+    fn drag(tree: &mut Tree, book: &Book, ctx: &egui::Context, from: &str, to: &str, dy: f32) -> Vec<TreeEvent> {
+        let (from, to) = (row(tree, from), row(tree, to) + vec2(0.0, dy));
+        drag_at(tree, book, ctx, from, to)
+    }
+
+    fn drag_at(tree: &mut Tree, book: &Book, ctx: &egui::Context, from: Pos2, to: Pos2) -> Vec<TreeEvent> {
+        tree.pointer(book, from, true, true);
+        tree.pointer(book, from.lerp(to, 0.5), false, true);
+        tree.pointer(book, to, false, true);
+        draw(tree, book, ctx); // the line where it lands is drawn
+        tree.pointer(book, to, false, false)
+    }
+
+    #[test]
+    fn dragging_scenes_and_chapters() {
+        let (book, mut tree, ctx) = setup("tree-drag");
+        // C onto the upper half of A: before A
+        drag(&mut tree, &book, &ctx, "C", "A", -ROW_H * 0.4);
+        assert_eq!(order(&book, "Prvo"), ["C", "A", "B"]);
+        draw(&mut tree, &book, &ctx);
+        // A onto the lower half of B: after B
+        drag(&mut tree, &book, &ctx, "A", "B", ROW_H * 0.4);
+        assert_eq!(order(&book, "Prvo"), ["C", "B", "A"]);
+        draw(&mut tree, &book, &ctx);
+        // B onto the other chapter's name: first in it
+        let ev = drag(&mut tree, &book, &ctx, "B", "Drugo", 0.0);
+        assert!(ev.iter().any(|e| matches!(e, TreeEvent::Moved { .. })));
+        assert_eq!(order(&book, "Drugo"), ["B", "D", "E", "F"]);
+        assert_eq!(order(&book, "Prvo"), ["C", "A"]);
+        draw(&mut tree, &book, &ctx);
+        // a whole chapter: Drugo before Prvo
+        drag(&mut tree, &book, &ctx, "Drugo", "Prvo", -ROW_H * 0.45);
+        let chapters: Vec<String> = project::list_dir(&book.root.join(CHAPTERS), false).into_iter().map(|e| e.display_name()).collect();
+        assert_eq!(chapters, ["Drugo", "Prvo"]);
+    }
+
+    #[test]
+    fn what_cannot_be_dragged_stays() {
+        let (book, mut tree, ctx) = setup("tree-nodrag");
+        let before = (order(&book, "Prvo"), order(&book, "Drugo"));
+        // a chapter onto a scene of another chapter: nowhere to land
+        drag(&mut tree, &book, &ctx, "Prvo", "E", 0.0);
+        draw(&mut tree, &book, &ctx);
+        // chapters/ itself and the book's files never move
+        drag(&mut tree, &book, &ctx, "chapters", "E", 0.0);
+        draw(&mut tree, &book, &ctx);
+        assert!(!tree.dragging());
+        // a short wobble is a click, not a drag
+        let a = row(&tree, "A");
+        assert!(drag_at(&mut tree, &book, &ctx, a, a + vec2(3.0, 2.0)).is_empty());
+        // Esc while dragging: nothing moves
+        tree.pointer(&book, row(&tree, "A"), true, true);
+        tree.pointer(&book, row(&tree, "F"), false, true);
+        assert!(tree.dragging());
+        assert!(tree.cancel_drag());
+        assert!(tree.pointer(&book, row(&tree, "F"), false, false).is_empty());
+        assert_eq!((order(&book, "Prvo"), order(&book, "Drugo")), before);
+        // a scene onto chapters/ (loose scenes are not allowed): nothing
+        drag(&mut tree, &book, &ctx, "A", "chapters", 0.0);
+        assert_eq!((order(&book, "Prvo"), order(&book, "Drugo")), before);
     }
 }

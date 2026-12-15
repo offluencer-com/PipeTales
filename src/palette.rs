@@ -55,6 +55,11 @@ impl Popup {
         Popup::new(Kind::Menu, keys::MENU.to_vec(), anchor)
     }
 
+    /// A right-click menu with its own list (lines = `None`).
+    pub fn context(anchor: Pos2, list: Vec<Option<Cmd>>) -> Popup {
+        Popup::new(Kind::Menu, list, anchor)
+    }
+
     fn new(kind: Kind, list: Vec<Option<Cmd>>, anchor: Pos2) -> Popup {
         Popup { kind, query: LineInput::new("", ""), list, selected: 0, top: 0, anchor, hits: Vec::new(), rect: Rect::NOTHING }
     }
@@ -159,7 +164,11 @@ impl Popup {
         let height = field_h + shown.iter().map(|&i| row_h(i)).sum::<f32>() + empty_h + 12.0;
         let min = match self.kind {
             Kind::Palette => pos2(area.center().x - width / 2.0, area.top() + (area.height() * 0.14).min(110.0)),
-            Kind::Menu => pos2(self.anchor.x.max(area.left() + 6.0), self.anchor.y),
+            // (a menu near the bottom opens upwards, so it is never cut off)
+            Kind::Menu => pos2(
+                self.anchor.x.max(area.left() + 6.0).min(area.right() - width - 6.0),
+                self.anchor.y.min(area.bottom() - height - 8.0).max(area.top() + 6.0),
+            ),
         };
         let rect = Rect::from_min_size(min, vec2(width, height));
         self.rect = rect;
@@ -195,9 +204,12 @@ impl Popup {
                 painter.rect_filled(row, 5.0, if i == self.selected { t.row } else { t.row.gamma_multiply(0.6) });
             }
             let info = keys::info(cmd);
-            let name = painter.text(pos2(row.left() + 12.0, row.center().y), Align2::LEFT_CENTER, info.name, FontId::proportional(15.0), t.text);
+            let name = painter.text(pos2(row.left() + 12.0, row.center().y), Align2::LEFT_CENTER, info.name, FontId::proportional(15.0), if cmd == Cmd::DeleteItem { DANGER } else { t.text });
             // the shortcut on the right (the palette shows the group when there is none)
-            let keys_text = keymap.label(cmd);
+            let mut keys_text = keymap.label(cmd);
+            if keys_text.is_empty() && self.kind == Kind::Menu {
+                keys_text = keys::tree_key(cmd).unwrap_or_default().to_string();
+            }
             let (right, color) = if keys_text.is_empty() && self.kind == Kind::Palette { (info.group.to_string(), t.faint.gamma_multiply(0.8)) } else { (keys_text, t.faint) };
             let room = row.right() - 12.0 - name.right() - 16.0;
             let g = painter.layout_no_wrap(right, FontId::proportional(13.0), color);
@@ -211,6 +223,9 @@ impl Popup {
 }
 
 /// The small ▾ next to the book's title (drawn, not a font letter).
+/// Delete and other things that cannot be taken back at once.
+pub const DANGER: Color32 = Color32::from_rgb(214, 98, 88);
+
 pub fn chevron(painter: &Painter, c: Pos2, color: Color32) {
     let s = Stroke::new(1.5, color);
     painter.line_segment([pos2(c.x - 4.0, c.y - 2.0), pos2(c.x, c.y + 2.0)], s);

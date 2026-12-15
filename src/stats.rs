@@ -125,6 +125,34 @@ pub struct Config {
     pub line_spacing: f32,
     /// Standard typing (like Word) instead of Vim keys.
     pub standard: bool,
+    /// How the lines of a paragraph sit while you write.
+    pub align: Align,
+}
+
+/// Text alignment while writing (only the look: the file stays the same).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    /// Both edges straight, like a printed book.
+    Justify,
+}
+
+impl Align {
+    pub const ALL: [Align; 3] = [Align::Left, Align::Center, Align::Justify];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Align::Left => "Left",
+            Align::Center => "Center",
+            Align::Justify => "Justify",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Align> {
+        Align::ALL.into_iter().find(|a| a.name().eq_ignore_ascii_case(s.trim()))
+    }
 }
 
 pub const DEFAULT_FONT_SIZE: f32 = 21.0;
@@ -148,6 +176,7 @@ impl Default for Config {
             device: String::new(),
             backup: None,
             last_backup: None,
+            align: Align::Left,
             standard: false,
         }
     }
@@ -184,16 +213,41 @@ pub fn config_dir() -> PathBuf {
             .filter(|p| p.is_absolute())
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
     };
-    base.unwrap_or_else(std::env::temp_dir).join("vwriter")
+    settings_dir_in(&base.unwrap_or_else(std::env::temp_dir))
+}
+
+/// `<base>/pipetales`, made from `<base>/vwriter` the first time.
+fn settings_dir_in(base: &Path) -> PathBuf {
+    let dir = base.join(crate::ID);
+    // the app was called Vwriter before 0.6: bring its settings along once
+    let old = base.join("vwriter");
+    if !dir.exists() && old.is_dir() {
+        let _ = copy_dir(&old, &dir);
+    }
+    dir
+}
+
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for e in fs::read_dir(from)? {
+        let e = e?;
+        let target = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_dir(&e.path(), &target)?;
+        } else {
+            fs::copy(e.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 /// Where new books go when none was opened before:
-/// `Documents/Vwriter/My Book` in your home folder.
+/// `Documents/pipeTales/My Book` in your home folder.
 pub fn default_book_dir() -> PathBuf {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    home.join("Documents").join("Vwriter").join("My Book")
+    home.join("Documents").join(crate::NAME).join("My Book")
 }
 
 impl Config {
@@ -217,6 +271,7 @@ impl Config {
                 "theme" if crate::themes::find(value, &crate::themes::load()).is_some() => c.theme = value.to_string(),
                 "device" => c.device = value.to_string(),
                 "typing" => c.standard = value.eq_ignore_ascii_case("standard"),
+                "align" => c.align = Align::parse(value).unwrap_or_default(),
                 "backup" => c.backup = path(),
                 "last_backup" => {
                     c.last_backup = value.split_once(' ').and_then(|(t, b)| Some((t.parse().ok()?, PathBuf::from(b))));
@@ -233,8 +288,8 @@ impl Config {
     pub fn to_text(&self) -> String {
         let p = |p: &Option<PathBuf>| p.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
         format!(
-            "# Vwriter settings (also changed from the Settings button in the tree)\nbook = {}\nfile = {}\nline = {}\n\
-             col = {}\ngoal = {}\n# vim or standard (like Word)\ntyping = {}\ntheme = {}\ntypeface = {}\nfont_size = {}\nline_spacing = {}\nwidth = {}\n\
+            "# pipeTales settings (also changed from the Settings button in the tree)\nbook = {}\nfile = {}\nline = {}\n\
+             col = {}\ngoal = {}\n# vim or standard (like Word)\ntyping = {}\n# left, center or justify (both edges straight, like a book)\nalign = {}\ntheme = {}\ntypeface = {}\nfont_size = {}\nline_spacing = {}\nwidth = {}\n\
              # font = /path/to/font.ttf  (empty = the typeface above)\nfont = {}\n\
              # this computer's name (shown in the history of a scene)\ndevice = {}\n\
              # the book is copied into this folder on every close and on Space b\nbackup = {}\nlast_backup = {}\n",
@@ -244,6 +299,7 @@ impl Config {
             self.col,
             self.goal,
             if self.standard { "standard" } else { "vim" },
+            self.align.name().to_lowercase(),
             self.theme,
             self.typeface,
             self.font_size,
@@ -309,6 +365,24 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn settings_of_vwriter_come_along_once() {
+        let base = crate::project::tests_support::temp_dir("settings-move");
+        fs::create_dir_all(base.join("vwriter/devices")).unwrap();
+        fs::write(base.join("vwriter/config.txt"), "book = /x\n").unwrap();
+        fs::write(base.join("vwriter/devices/a.txt"), "a").unwrap();
+        let dir = settings_dir_in(&base);
+        assert_eq!(dir, base.join("pipetales"));
+        assert_eq!(fs::read_to_string(dir.join("config.txt")).unwrap(), "book = /x\n");
+        assert!(dir.join("devices/a.txt").is_file());
+        assert!(base.join("vwriter/config.txt").is_file(), "the old folder stays (an older version may still run)");
+        // later changes are never overwritten by the old folder
+        fs::write(dir.join("config.txt"), "book = /y\n").unwrap();
+        settings_dir_in(&base);
+        assert_eq!(fs::read_to_string(dir.join("config.txt")).unwrap(), "book = /y\n");
+    }
+
     use super::*;
     use crate::project::tests_support::temp_dir;
 
@@ -372,6 +446,7 @@ mod tests {
             backup: Some(PathBuf::from("/home/x/Proton Drive/Backup")),
             last_backup: Some((1_800_000_000, PathBuf::from("/home/x/Knjiga"))),
             standard: true,
+            align: Align::Justify,
         };
         assert_eq!(Config::parse(&c.to_text()), c);
         assert_eq!(Config::parse("garbage\ngoal = x"), Config { device: computer_name(), ..Config::default() });

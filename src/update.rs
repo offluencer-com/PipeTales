@@ -16,7 +16,8 @@ use crate::net;
 const REPO: &str = "offluencer-com/vwriter";
 
 /// Name of the program file in a GitHub release, for this system.
-pub const ASSET: &str = if cfg!(windows) { "vwriter-windows-x86_64.exe" } else { "vwriter-linux-x86_64" };
+/// (Releases also carry the old `vwriter-…` names, which Vwriter 0.4–0.5 look for.)
+pub const ASSET: &str = if cfg!(windows) { "pipetales-windows-x86_64.exe" } else { "pipetales-linux-x86_64" };
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
@@ -209,7 +210,7 @@ fn old_path(exe: &Path) -> PathBuf {
     exe.with_extension("old")
 }
 
-/// Windows keeps the replaced program as `vwriter.old` until the next start.
+/// Windows keeps the replaced program as `pipetales.old` until the next start.
 fn remove_leftovers() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = fs::remove_file(old_path(&exe));
@@ -232,7 +233,9 @@ mod tests {
 
     const JSON: &str = r#"{"tag_name":"v0.3.0","assets":[
         {"browser_download_url":"https://github.com/x/releases/download/v0.3.0/vwriter-linux-x86_64"},
-        {"browser_download_url":"https://github.com/x/releases/download/v0.3.0/vwriter-windows-x86_64.exe"}]}"#;
+        {"browser_download_url":"https://github.com/x/releases/download/v0.3.0/pipetales-linux-x86_64"},
+        {"browser_download_url":"https://github.com/x/releases/download/v0.3.0/vwriter-windows-x86_64.exe"},
+        {"browser_download_url":"https://github.com/x/releases/download/v0.3.0/pipetales-windows-x86_64.exe"}]}"#;
 
     #[test]
     fn newer_release_is_offered() {
@@ -240,6 +243,7 @@ mod tests {
             State::Available { version, url } => {
                 assert_eq!(version, "v0.3.0");
                 assert!(url.ends_with(&format!("/{ASSET}")));
+                assert!(url.contains("/pipetales-"), "the new name, not the one kept for old versions");
             }
             s => panic!("{s:?}"),
         }

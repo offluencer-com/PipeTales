@@ -13,12 +13,16 @@ jobs:
     strategy:
       matrix:
         include:
+          # `old`: the name Vwriter 0.4–0.5 look for when they check for
+          # updates, so they still find this version
           - os: ubuntu-latest
-            file: vwriter
-            asset: vwriter-linux-x86_64
+            file: pipetales
+            asset: pipetales-linux-x86_64
+            old: vwriter-linux-x86_64
           - os: windows-latest
-            file: vwriter.exe
-            asset: vwriter-windows-x86_64.exe
+            file: pipetales.exe
+            asset: pipetales-windows-x86_64.exe
+            old: vwriter-windows-x86_64.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -30,7 +34,9 @@ jobs:
       - run: cargo build --release
       - name: Rename
         shell: bash
-        run: cp target/release/${{ matrix.file }} ${{ matrix.asset }}
+        run: |
+          cp target/release/${{ matrix.file }} ${{ matrix.asset }}
+          cp target/release/${{ matrix.file }} ${{ matrix.old }}
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
@@ -39,4 +45,6 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.asset }}
+          files: |
+            ${{ matrix.asset }}
+            ${{ matrix.old }}

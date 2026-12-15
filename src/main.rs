@@ -1,4 +1,4 @@
-//! Vwriter: a minimal, fast writing app with Vim keys.
+//! pipeTales: a minimal, fast writing app with Vim keys.
 //!
 //! The code is split into small parts:
 //! - `backup`  copy of the book in a backup folder
@@ -37,7 +37,10 @@ mod backup;
 mod buffer;
 mod compile;
 mod emphasis;
+mod find;
+mod focus;
 mod history;
+mod icon;
 mod history_page;
 mod input;
 mod map;
@@ -62,11 +65,16 @@ mod zip;
 
 use std::path::PathBuf;
 
-const HELP: &str = "Vwriter — a minimal writing app
+/// The app's name, as people see it. The only place it is written.
+pub const NAME: &str = "pipeTales";
+/// The same, for file and folder names (the program, the settings folder).
+pub const ID: &str = "pipetales";
 
-usage: vwriter [book-folder]
+const HELP: &str = "pipeTales — a minimal writing app
 
-Without an argument it opens the last book (or Documents/Vwriter/My Book).
+usage: pipetales [book-folder]
+
+Without an argument it opens the last book (or Documents/pipeTales/My Book).
 Space e  tree   ·   Space l  PDF   ·   Space l v  view PDF   ·   Space g  daily goal
 ";
 
@@ -79,7 +87,7 @@ fn main() -> eframe::Result {
                 return Ok(());
             }
             "-V" | "--version" => {
-                println!("vwriter {}", env!("CARGO_PKG_VERSION"));
+                println!("{ID} {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             _ => book = Some(PathBuf::from(arg)),
@@ -88,8 +96,9 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Vwriter")
-            .with_app_id("vwriter")
+            .with_title(NAME)
+            .with_app_id(ID)
+            .with_icon(icon::window_icon())
             .with_inner_size([1000.0, 760.0])
             .with_min_inner_size([420.0, 300.0])
             // a test window never takes the keyboard from what you are doing
@@ -97,5 +106,5 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    eframe::run_native("Vwriter", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, book)))))
+    eframe::run_native(NAME, options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, book)))))
 }

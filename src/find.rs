@@ -29,6 +29,55 @@ pub struct Options {
 
 /// Every place `query` is in `line`, as character ranges.
 pub fn find_in_line(line: &str, query: &str, o: Options) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    if o.match_case {
+        return find_exact(line, query, o.whole_word);
+    }
+    // ignoring case: look in the lower-case line, when lowering keeps every
+    // letter one letter (almost always; "İ" is one that does not)
+    let (l, q) = (lower(line), lower(query));
+    if l.chars().count() == line.chars().count() && q.chars().count() == query.chars().count() {
+        find_exact(&l, &q, o.whole_word)
+    } else {
+        find_slow(line, query, o)
+    }
+}
+
+/// Lower case letter by letter (unlike `str::to_lowercase`, a letter does not
+/// depend on its neighbours: Σ is always σ), so it agrees with `find_slow`.
+fn lower(s: &str) -> String {
+    s.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// Finds `query` as it is, quickly (byte search), and counts in characters.
+fn find_exact(line: &str, query: &str, whole_word: bool) -> Vec<(usize, usize)> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let q_chars = query.chars().count();
+    let mut out = Vec::new();
+    let mut from = 0; // bytes
+    let (mut counted_to, mut chars_before) = (0, 0); // char index of byte `counted_to`
+    while let Some(i) = line[from..].find(query) {
+        let start = from + i;
+        let end = start + query.len();
+        let bounded = !whole_word
+            || line[..start].chars().next_back().is_none_or(|c| !word(c)) && line[end..].chars().next().is_none_or(|c| !word(c));
+        if bounded {
+            chars_before += line[counted_to..start].chars().count();
+            counted_to = start;
+            out.push((chars_before, chars_before + q_chars));
+            from = end; // places never overlap
+        } else {
+            from = start + line[start..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    out
+}
+
+/// The same, letter by letter (for the rare letters that change length
+/// when lowered).
+fn find_slow(line: &str, query: &str, o: Options) -> Vec<(usize, usize)> {
     let text: Vec<char> = line.chars().collect();
     let q: Vec<char> = query.chars().collect();
     if q.is_empty() || q.len() > text.len() {
@@ -133,6 +182,10 @@ pub struct FindPage {
     /// The book's text files and their text (the open file as it is in the
     /// editor, saved or not).
     files: Vec<(PathBuf, String)>,
+    /// The same texts in lower case, to skip files without the word quickly.
+    lower: Vec<String>,
+    /// Lowering kept every letter one letter (almost always).
+    same_len: Vec<bool>,
     /// The open file, if any (for "this file").
     open: Option<PathBuf>,
     pub found: Vec<Found>,
@@ -153,6 +206,8 @@ impl FindPage {
             options: Options::default(),
             scope: if open.is_some() { Scope::ThisFile } else { Scope::Book },
             files: Vec::new(),
+            lower: Vec::new(),
+            same_len: Vec::new(),
             open: open.as_ref().map(|(p, _)| p.to_path_buf()),
             found: Vec::new(),
             selected: 0,
@@ -180,6 +235,8 @@ impl FindPage {
                 std::fs::read_to_string(&p).ok().map(|t| (p, t))
             })
             .collect();
+        self.lower = self.files.iter().map(|(_, t)| lower(t)).collect();
+        self.same_len = self.files.iter().zip(&self.lower).map(|((_, t), l)| t.chars().count() == l.chars().count()).collect();
         self.search();
     }
 
@@ -198,12 +255,23 @@ impl FindPage {
         if q.is_empty() {
             return;
         }
+        let lower_q = lower(&q);
         for (i, (path, text)) in self.files.iter().enumerate() {
             if self.scope == Scope::ThisFile && self.open.as_deref() != Some(path.as_path()) {
                 continue;
             }
-            for (n, line) in text.split('\n').enumerate() {
-                for (a, b) in find_in_line(line, &q, self.options) {
+            // most files do not have the word at all
+            let has = if self.options.match_case { text.contains(q.as_str()) } else { self.lower[i].contains(lower_q.as_str()) };
+            if !has && lower_q.chars().count() == q.chars().count() {
+                continue;
+            }
+            // ignoring case, the lower-case copy is searched as it is when
+            // it has the same letters (positions then agree)
+            let quick = !self.options.match_case && self.same_len[i] && lower_q.chars().count() == q.chars().count();
+            let source = if quick { &self.lower[i] } else { text };
+            for (n, line) in source.split('\n').enumerate() {
+                let hits = if quick { find_exact(line, &lower_q, self.options.whole_word) } else { find_in_line(line, &q, self.options) };
+                for (a, b) in hits {
                     self.found.push(Found { file: i, line: n, start: a, end: b });
                 }
             }
@@ -549,6 +617,24 @@ mod tests {
         assert!(find_in_line("ab", "abc", o).is_empty());
         // places never overlap
         assert_eq!(find_in_line("aaaa", "aa", o), [(0, 2), (2, 4)]);
+    }
+
+    #[test]
+    fn the_quick_search_finds_exactly_what_the_slow_one_does() {
+        // many random lines of Serbian, Russian and odd letters, every option
+        let letters: Vec<char> = "aAšŠđĐčČćĆžŽ ijIJ.,—_İıßẞЧчΣσς1 ".chars().collect();
+        let mut seed: u32 = 7;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 8) as usize % n
+        };
+        for _ in 0..4000 {
+            let line: String = (0..next(30)).map(|_| letters[next(letters.len())]).collect();
+            let query: String = (0..1 + next(3)).map(|_| letters[next(letters.len())]).collect();
+            for o in [Options::default(), CASE, WORD, Options { match_case: true, whole_word: true }] {
+                assert_eq!(find_in_line(&line, &query, o), find_slow(&line, &query, o), "{line:?} {query:?} {o:?}");
+            }
+        }
     }
 
     #[test]

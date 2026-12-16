@@ -15,8 +15,33 @@ use crate::project::META;
 pub fn count_words(text: &str) -> usize {
     text.lines()
         .filter(|l| !l.trim_start().starts_with("![") && !crate::meta::is_meta_line(l))
-        .map(|l| l.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count())
+        .map(words_in_line)
         .sum()
+}
+
+/// Words in one line: pieces between spaces with a letter or digit in
+/// them. Plain (ASCII) letters and spaces are checked byte by byte, which
+/// is fast; only other characters are decoded.
+fn words_in_line(line: &str) -> usize {
+    let mut count = 0;
+    let mut in_word = false;
+    let mut has_letter = false;
+    for c in line.chars() {
+        let space = if c.is_ascii() { c.is_ascii_whitespace() } else { c.is_whitespace() };
+        if space {
+            if in_word && has_letter {
+                count += 1;
+            }
+            in_word = false;
+            has_letter = false;
+        } else {
+            in_word = true;
+            if !has_letter {
+                has_letter = if c.is_ascii() { c.is_ascii_alphanumeric() } else { c.is_alphanumeric() };
+            }
+        }
+    }
+    count + usize::from(in_word && has_letter)
 }
 
 pub fn today() -> String {
@@ -365,6 +390,21 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn quick_word_count_agrees_with_the_plain_one() {
+        let plain = |l: &str| l.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count();
+        let letters: Vec<char> = "ab šđ—–-… \t\u{a0}\u{2009}\u{3000}1.,!?«»ЧΣ\u{feff}\u{200b}".chars().collect();
+        let mut seed: u32 = 3;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 8) as usize % n
+        };
+        for _ in 0..5000 {
+            let line: String = (0..next(40)).map(|_| letters[next(letters.len())]).collect();
+            assert_eq!(words_in_line(&line), plain(&line), "{line:?}");
+        }
+    }
 
     #[test]
     fn settings_of_vwriter_come_along_once() {

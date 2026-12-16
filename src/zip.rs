@@ -13,18 +13,42 @@ pub struct Entry {
     pub time: i64,
 }
 
-/// Writes a zip with these entries.
-pub fn write(out: &mut impl Write, entries: &[Entry]) -> io::Result<()> {
-    let mut central = Vec::new();
-    let mut offset: u64 = 0;
-    for e in entries {
+/// Files that are already packed: compressing them again only costs time.
+fn already_packed(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    matches!(ext, "jpg" | "jpeg" | "png" | "webp" | "gif" | "zip" | "pdf" | "docx" | "epub" | "gz" | "7z" | "mp3" | "mp4" | "ogg")
+}
+
+/// Writes a zip one file at a time, so a big book never has to be in
+/// memory at once.
+pub struct Writer<W: Write> {
+    out: W,
+    central: Vec<u8>,
+    offset: u64,
+    count: usize,
+}
+
+impl<W: Write> Writer<W> {
+    pub fn new(out: W) -> Self {
+        Writer { out, central: Vec::new(), offset: 0, count: 0 }
+    }
+
+    pub fn add(&mut self, e: &Entry) -> io::Result<()> {
         let crc = crc32fast::hash(&e.data);
-        let packed = miniz_oxide::deflate::compress_to_vec(&e.data, 6);
-        let (method, body): (u16, &[u8]) = if packed.len() < e.data.len() { (8, &packed) } else { (0, &e.data) };
+        let packed = if already_packed(&e.name) || e.data.is_empty() {
+            None
+        } else {
+            Some(miniz_oxide::deflate::compress_to_vec(&e.data, 6)).filter(|p| p.len() < e.data.len())
+        };
+        let (method, body): (u16, &[u8]) = match &packed {
+            Some(p) => (8, p),
+            None => (0, &e.data),
+        };
         let (time, date) = dos_time(e.time);
         let name = e.name.as_bytes();
-        if offset > u32::MAX as u64 || e.data.len() > u32::MAX as usize {
-            return Err(io::Error::other("the book is too big for a zip file (over 4 GB)"));
+        if self.offset + (body.len() + 30 + name.len()) as u64 > u32::MAX as u64 || self.count >= u16::MAX as usize {
+            return Err(io::Error::other("the book is too big for a zip file (over 4 GB or 65 535 files)"));
         }
         let mut head = Vec::with_capacity(30 + name.len());
         head.extend(0x04034b50u32.to_le_bytes());
@@ -39,32 +63,50 @@ pub fn write(out: &mut impl Write, entries: &[Entry]) -> io::Result<()> {
         head.extend((name.len() as u16).to_le_bytes());
         head.extend(0u16.to_le_bytes());
         head.extend(name);
-        out.write_all(&head)?;
-        out.write_all(body)?;
+        self.out.write_all(&head)?;
+        self.out.write_all(body)?;
 
-        central.extend(0x02014b50u32.to_le_bytes());
-        central.extend(20u16.to_le_bytes()); // made by
-        central.extend(head[4..30].iter()); // the same fields as above
-        central.extend(0u16.to_le_bytes()); // comment
-        central.extend(0u16.to_le_bytes()); // disk
-        central.extend(0u16.to_le_bytes()); // internal attributes
+        let c = &mut self.central;
+        c.extend(0x02014b50u32.to_le_bytes());
+        c.extend(20u16.to_le_bytes()); // made by
+        c.extend(head[4..30].iter()); // the same fields as above
+        c.extend(0u16.to_le_bytes()); // comment
+        c.extend(0u16.to_le_bytes()); // disk
+        c.extend(0u16.to_le_bytes()); // internal attributes
         let folder = e.name.ends_with('/');
-        central.extend((if folder { 0x10u32 } else { 0 }).to_le_bytes());
-        central.extend((offset as u32).to_le_bytes());
-        central.extend(name);
-        offset += (head.len() + body.len()) as u64;
+        c.extend((if folder { 0x10u32 } else { 0 }).to_le_bytes());
+        c.extend((self.offset as u32).to_le_bytes());
+        c.extend(name);
+        self.offset += (head.len() + body.len()) as u64;
+        self.count += 1;
+        Ok(())
     }
-    let count = entries.len() as u16;
-    out.write_all(&central)?;
-    let mut end = Vec::with_capacity(22);
-    end.extend(0x06054b50u32.to_le_bytes());
-    end.extend([0u8; 4]); // disks
-    end.extend(count.to_le_bytes());
-    end.extend(count.to_le_bytes());
-    end.extend((central.len() as u32).to_le_bytes());
-    end.extend((offset as u32).to_le_bytes());
-    end.extend(0u16.to_le_bytes());
-    out.write_all(&end)
+
+    /// Writes the table of contents at the end; gives the output back.
+    pub fn finish(mut self) -> io::Result<W> {
+        let count = self.count as u16;
+        self.out.write_all(&self.central)?;
+        let mut end = Vec::with_capacity(22);
+        end.extend(0x06054b50u32.to_le_bytes());
+        end.extend([0u8; 4]); // disks
+        end.extend(count.to_le_bytes());
+        end.extend(count.to_le_bytes());
+        end.extend((self.central.len() as u32).to_le_bytes());
+        end.extend((self.offset as u32).to_le_bytes());
+        end.extend(0u16.to_le_bytes());
+        self.out.write_all(&end)?;
+        Ok(self.out)
+    }
+}
+
+/// Writes a zip with these entries.
+#[cfg(test)]
+pub fn write(out: &mut impl Write, entries: &[Entry]) -> io::Result<()> {
+    let mut w = Writer::new(out);
+    for e in entries {
+        w.add(e)?;
+    }
+    w.finish().map(|_| ())
 }
 
 /// The files of a zip, unpacked: (name, data). Folders end with `/` and
@@ -157,7 +199,10 @@ mod tests {
         ];
         let mut zip = Vec::new();
         write(&mut zip, &entries).unwrap();
-        assert!(zip.len() < text.len(), "text is compressed");
+        assert!(zip.len() < text.len() / 4 + random.len() + 600, "text is compressed");
+        // a picture is stored as it is (packing it again would be slow and gain nothing)
+        let pic = zip.windows(random.len()).any(|w| w == random.as_slice());
+        assert!(pic, "the .jpg is stored unpacked");
         let back = read(&zip).unwrap();
         assert_eq!(back.len(), 4);
         for (e, (name, data)) in entries.iter().zip(&back) {

@@ -1,6 +1,6 @@
 [package]
 name = "pipetales"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 description = "Minimal, fast, vim-style writing app for novels"
 license = "MIT"
@@ -25,3 +25,8 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+
+# fast like a release, but with the test script mode (heavy test, tools/heavy_book.py)
+[profile.heavy]
+inherits = "release"
+debug-assertions = true

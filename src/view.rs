@@ -497,17 +497,50 @@ impl Rows for TextLayout {
 // Pictures
 // ----------------------------------------------------------------------
 
-enum Picture {
-    Loading,
-    Ready(TextureHandle),
-    Failed,
+/// One picture: its texture (once loaded) and how big it was loaded.
+struct Picture {
+    texture: Option<TextureHandle>,
+    failed: bool,
+    /// The longest side it was loaded at (pixels).
+    side: u32,
+    /// Being loaded at this side (0: not loading).
+    loading: u32,
+    /// Last drawn: pictures not drawn for a while are forgotten.
+    used: std::time::Instant,
+}
+
+/// Sizes pictures are loaded at: the smallest that is sharp where it is
+/// drawn, so a small card never holds a big picture in memory.
+const SIDES: [u32; 4] = [256, 512, 1024, 1600];
+/// A picture not drawn for this long is dropped from memory (it loads again
+/// when it is needed).
+const FORGET_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn side_for(px: f32) -> u32 {
+    SIDES.into_iter().find(|&s| s as f32 >= px).unwrap_or(SIDES[SIDES.len() - 1])
+}
+
+/// Decoding a big picture (a world map of 8000×5000 is 160 MB unpacked)
+/// leaves freed memory that Linux's allocator keeps for later; this hands
+/// it back, so the app stays small after a big picture was shown.
+pub fn give_back_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: malloc_trim only returns unused memory to the system.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
 }
 
 /// Loads pictures in a background thread so the window never freezes.
 pub struct Pictures {
     items: HashMap<PathBuf, Picture>,
-    tx: Sender<(PathBuf, Option<ColorImage>)>,
-    rx: Receiver<(PathBuf, Option<ColorImage>)>,
+    tx: Sender<(PathBuf, u32, Option<ColorImage>)>,
+    rx: Receiver<(PathBuf, u32, Option<ColorImage>)>,
 }
 
 impl Default for Pictures {
@@ -518,15 +551,24 @@ impl Default for Pictures {
 }
 
 impl Pictures {
-    /// Takes finished pictures from the loader thread.
+    /// Takes finished pictures from the loader thread, and forgets the ones
+    /// not drawn for a while.
     pub fn receive(&mut self, ctx: &egui::Context) {
-        while let Ok((path, img)) = self.rx.try_recv() {
-            let pic = match img {
-                Some(img) => Picture::Ready(ctx.load_texture(path.to_string_lossy(), img, TextureOptions::LINEAR)),
-                None => Picture::Failed,
-            };
-            self.items.insert(path, pic);
+        while let Ok((path, side, img)) = self.rx.try_recv() {
+            let Some(p) = self.items.get_mut(&path) else { continue };
+            if p.loading == side {
+                p.loading = 0;
+            }
+            match img {
+                Some(img) => {
+                    p.texture = Some(ctx.load_texture(path.to_string_lossy(), img, TextureOptions::LINEAR));
+                    p.side = side;
+                    p.failed = false;
+                }
+                None => p.failed = true,
+            }
         }
+        self.items.retain(|_, p| p.loading != 0 || p.used.elapsed() < FORGET_AFTER);
     }
 
     /// Forget everything (another book was opened).
@@ -534,31 +576,51 @@ impl Pictures {
         self.items.clear();
     }
 
-    fn get(&mut self, path: &Path, ctx: &egui::Context) -> Option<&TextureHandle> {
-        if !self.items.contains_key(path) {
-            self.items.insert(path.to_path_buf(), Picture::Loading);
+    /// How many pictures are in memory (for tests).
+    #[cfg(test)]
+    pub fn loaded(&self) -> usize {
+        self.items.values().filter(|p| p.texture.is_some()).count()
+    }
+
+    /// The picture, loaded big enough for its longest side to be `px`
+    /// pixels (None while it loads; a smaller one is shown meanwhile).
+    fn get_sized(&mut self, path: &Path, px: f32, ctx: &egui::Context) -> Option<&TextureHandle> {
+        let max = ctx.input(|i| i.max_texture_side).min(SIDES[SIDES.len() - 1] as usize) as u32;
+        let side = side_for(px).min(max);
+        let p = self.items.entry(path.to_path_buf()).or_insert_with(|| Picture {
+            texture: None,
+            failed: false,
+            side: 0,
+            loading: 0,
+            used: std::time::Instant::now(),
+        });
+        p.used = std::time::Instant::now();
+        if p.side < side && p.loading < side && !p.failed {
+            p.loading = side;
             let tx = self.tx.clone();
             let ctx = ctx.clone();
             let path = path.to_path_buf();
-            let max = ctx.input(|i| i.max_texture_side).min(1600) as u32;
             std::thread::spawn(move || {
                 let img = image::open(&path).ok().map(|img| {
-                    let img = if img.width() > max || img.height() > max { img.thumbnail(max, max) } else { img };
+                    let img = if img.width() > side || img.height() > side { img.thumbnail(side, side) } else { img };
                     let rgba = img.to_rgba8();
                     ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
                 });
-                let _ = tx.send((path, img));
+                let _ = tx.send((path, side, img));
+                give_back_memory();
                 ctx.request_repaint();
             });
         }
-        match self.items.get(path) {
-            Some(Picture::Ready(t)) => Some(t),
-            _ => None,
-        }
+        self.items.get(path).and_then(|p| p.texture.as_ref())
+    }
+
+    /// The picture at its biggest size (for pictures shown at full width).
+    fn get(&mut self, path: &Path, ctx: &egui::Context) -> Option<&TextureHandle> {
+        self.get_sized(path, f32::MAX, ctx)
     }
 
     pub fn failed(&self, path: &Path) -> bool {
-        matches!(self.items.get(path), Some(Picture::Failed))
+        self.items.get(path).is_some_and(|p| p.failed)
     }
 }
 
@@ -1177,7 +1239,19 @@ pub fn paint_picture(
     label: &str,
 ) {
     let round = CornerRadius::same(round);
-    let tex = path.and_then(|p| pictures.get(p, ctx)).map(|t| (t.id(), t.resolution()));
+    let ppp = ctx.pixels_per_point();
+    let mut px = rect.width().max(rect.height()) * ppp;
+    let mut tex = path.and_then(|p| pictures.get_sized(p, px, ctx)).map(|t| (t.id(), t.resolution()));
+    // a cut-off picture must cover the box: its longest side may need to be
+    // longer than the box's (a wide banner in a squarer card)
+    if cover && let (Some(p), Some((_, [tw, th]))) = (path, tex) {
+        let long = tw.max(th) as f32;
+        let need = (rect.width() * ppp * long / tw as f32).max(rect.height() * ppp * long / th as f32);
+        if need > px {
+            px = need;
+            tex = pictures.get_sized(p, px, ctx).map(|t| (t.id(), t.resolution()));
+        }
+    }
     match tex {
         Some((id, [tw, th])) => {
             let (bw, bh) = (rect.width(), rect.height());
@@ -1241,6 +1315,56 @@ mod tests {
         let out = ctx.run_ui(Default::default(), |_| {});
         let l = TextLayout { ctx, width: 2000.0, font_size: 20.0, spacing: 1.5, indent: false, fields: false, align: Align::Left, view_height: 600.0 };
         (l, out)
+    }
+
+    /// Waits until the loader thread has sent the picture in.
+    fn wait_for(pics: &mut Pictures, ctx: &egui::Context, path: &Path, side: u32) {
+        for _ in 0..500 {
+            pics.receive(ctx);
+            if pics.items.get(path).is_some_and(|p| p.side >= side) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the picture did not load");
+    }
+
+    #[test]
+    fn pictures_load_as_big_as_they_are_shown_and_are_let_go() {
+        let dir = crate::project::tests_support::temp_dir("pictures");
+        let path = dir.join("banner.png");
+        image::RgbaImage::from_pixel(3000, 1000, image::Rgba([200, 120, 40, 255])).save(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear();
+        let mut pics = Pictures::default();
+        // a small card: a small picture
+        assert!(pics.get_sized(&path, 300.0, &ctx).is_none(), "loads in the background");
+        wait_for(&mut pics, &ctx, &path, 512);
+        assert_eq!(pics.get_sized(&path, 300.0, &ctx).unwrap().resolution(), [512, 171]);
+        // shown bigger: loaded again, bigger (never more than 1600)
+        pics.get_sized(&path, 1100.0, &ctx);
+        wait_for(&mut pics, &ctx, &path, 1600);
+        assert_eq!(pics.get_sized(&path, 1100.0, &ctx).unwrap().resolution(), [1600, 533]);
+        assert_eq!(pics.get(&path, &ctx).unwrap().resolution(), [1600, 533]);
+        assert_eq!(pics.loaded(), 1);
+        // not shown for a while: let go
+        pics.items.get_mut(&path).unwrap().used -= FORGET_AFTER;
+        pics.receive(&ctx);
+        assert_eq!(pics.loaded(), 0);
+        // a missing picture fails once, quietly
+        let gone = dir.join("gone.png");
+        pics.get_sized(&gone, 100.0, &ctx);
+        for _ in 0..500 {
+            pics.receive(&ctx);
+            if pics.failed(&gone) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(pics.failed(&gone));
+        assert_eq!(side_for(10.0), 256);
+        assert_eq!(side_for(5000.0), 1600);
     }
 
     /// The gap before and after an emphasised word, in pixels.

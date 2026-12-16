@@ -366,25 +366,8 @@ impl App {
     /// Scenes that mention a character or place: its name (without the
     /// last letter of longer names, so "Nikitom" and "Golgoroda" count).
     fn find_mentions(&self, path: &Path) -> Vec<(String, PathBuf)> {
-        let name = project::display_name(path, false);
-        let Some(first) = name.split_whitespace().find(|w| w.chars().count() >= 3 && !["House", "Kuća", "Kralj", "King"].contains(w)) else {
-            return Vec::new();
-        };
-        let n = first.chars().count();
-        let stem: String = if n > 4 { first.chars().take(n - 1).collect() } else { first.to_string() };
-        let mut out = Vec::new();
-        for (chapter, scenes) in self.book.chapters() {
-            for scene in scenes {
-                let text = if self.file.as_deref() == Some(scene.as_path()) { self.buf.to_text() } else { fs::read_to_string(&scene).unwrap_or_default() };
-                let found = text
-                    .split(|c: char| !c.is_alphanumeric())
-                    .any(|w| w.starts_with(&stem) && w.chars().count() <= stem.chars().count() + 4);
-                if found {
-                    out.push((format!("{chapter}  ›  {}", project::display_name(&scene, false)), scene));
-                }
-            }
-        }
-        out
+        let open = self.file.as_deref().map(|f| (f, self.buf.to_text()));
+        project::scenes_mentioning(&self.book, path, open.as_ref().map(|(f, t)| (*f, t.as_str())))
     }
 
     /// Reloads the open file from disk after the plot board changed it.
@@ -1502,12 +1485,15 @@ impl App {
                         self.last_find = p.query().to_string();
                     }
                     self.page = Page::Text;
+                    // the whole book was in memory for the search
+                    crate::view::give_back_memory();
                 }
                 FindEvent::Open { path, line, start, end } => {
                     if let Page::Find(p) = &self.page {
                         self.last_find = p.query().to_string();
                     }
                     self.page = Page::Text;
+                    crate::view::give_back_memory();
                     self.open_file(&path, ctx);
                     if self.file.as_deref() == Some(path.as_path()) {
                         self.vim.show_found(&mut self.buf, Pos::new(line, start), Pos::new(line, end));
@@ -1974,6 +1960,12 @@ impl App {
                     continue;
                 }
                 crate::script::Step::Wait => continue,
+                crate::script::Step::Mark(name) => {
+                    if let Some(s) = self.script.as_mut() {
+                        s.mark(name);
+                    }
+                    continue;
+                }
             };
             let shortcut = k.ctrl
                 && match k.key {
@@ -1991,6 +1983,10 @@ impl App {
             return;
         }
         if self.shot_done.load(Ordering::SeqCst) {
+            if !script.marks.is_empty() {
+                eprint!("{}", script.report());
+                script.marks.clear();
+            }
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
@@ -2265,7 +2261,32 @@ fn text_align(kind: FileKind, chosen: Align) -> Align {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(debug_assertions)]
+        let started = std::time::Instant::now();
+        self.frame(ui, frame);
+        #[cfg(debug_assertions)]
+        if let Some(s) = self.script.as_mut() {
+            s.frame_done(started.elapsed());
+        }
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // (the whole window is painted every frame; this only shows while it opens)
+        let c = theme::t().bg;
+        [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save();
+        self.keep_version();
+        self.backup_on_exit();
+        self.on_exit_save();
+    }
+}
+
+impl App {
+    fn frame(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pictures.receive(&ctx);
         self.poll_compile();
@@ -2308,19 +2329,6 @@ impl eframe::App for App {
 
         self.timers(&ctx);
         self.draw(ui, full, area, &layout);
-    }
-
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        // (the whole window is painted every frame; this only shows while it opens)
-        let c = theme::t().bg;
-        [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.save();
-        self.keep_version();
-        self.backup_on_exit();
-        self.on_exit_save();
     }
 }
 

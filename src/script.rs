@@ -6,7 +6,13 @@
 //!                                       <RClick 120 40> right-clicks,
 //!                                       <Drag 20 100 20 300> drags and lets go,
 //!                                       <DragHold …> drags and keeps holding
+//!                                       <Mark name> starts a measured step
 //! VWRITER_TEST_SHOT=/path/shot.png      save a screenshot afterwards and quit
+//!
+//! With marks, a table is printed at the end: for every step the frames, the
+//! time spent making them (all and the slowest) and the memory (RssAnon)
+//! when it started. Build with `--profile heavy` (fast like a release) to
+//! measure for real: see tools/heavy_book.py.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -20,6 +26,30 @@ pub enum Step {
     /// from, to, and whether the button is let go at the end
     Drag([f32; 4], bool),
     Wait,
+    Mark(String),
+}
+
+/// One measured step.
+pub struct Mark {
+    pub name: String,
+    pub rss_kb: u64,
+    pub frames: u32,
+    pub total: Duration,
+    pub slowest: Duration,
+    pub started: Instant,
+    /// Until the next step started (or the end).
+    pub wall: Option<Duration>,
+}
+
+/// When the program started (set first thing in main).
+pub static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// The memory the program itself uses (not the shared graphics libraries).
+pub fn rss_anon_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("RssAnon:")).and_then(|l| l.split_whitespace().nth(1)?.parse().ok()))
+        .unwrap_or(0)
 }
 
 pub struct Script {
@@ -28,6 +58,9 @@ pub struct Script {
     pub shot: Option<String>,
     pub shot_requested: bool,
     pub frames: u32,
+    pub marks: Vec<Mark>,
+    /// From the start of the program to the end of the first frame.
+    pub first_frame: Option<Duration>,
 }
 
 impl Script {
@@ -37,7 +70,66 @@ impl Script {
         if keys.is_none() && shot.is_none() {
             return None;
         }
-        Some(Script { steps: parse(&keys.unwrap_or_default()), resume: None, shot, shot_requested: false, frames: 0 })
+        Some(Script {
+            steps: parse(&keys.unwrap_or_default()),
+            resume: None,
+            shot,
+            shot_requested: false,
+            frames: 0,
+            marks: Vec::new(),
+            first_frame: None,
+        })
+    }
+
+    pub fn mark(&mut self, name: String) {
+        if let Some(m) = self.marks.last_mut() {
+            m.wall = Some(m.started.elapsed());
+        }
+        self.marks.push(Mark {
+            name,
+            rss_kb: rss_anon_kb(),
+            frames: 0,
+            total: Duration::ZERO,
+            slowest: Duration::ZERO,
+            started: Instant::now(),
+            wall: None,
+        });
+    }
+
+    /// A frame was made in `took`.
+    pub fn frame_done(&mut self, took: Duration) {
+        if self.first_frame.is_none() {
+            self.first_frame = START.get().map(|s| s.elapsed());
+        }
+        if let Some(m) = self.marks.last_mut() {
+            m.frames += 1;
+            m.total += took;
+            m.slowest = m.slowest.max(took);
+        }
+    }
+
+    /// The table of the measured steps.
+    pub fn report(&self) -> String {
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let mut out = String::new();
+        if let Some(f) = self.first_frame {
+            out += &format!("first frame after {:.0} ms\n", ms(f));
+        }
+        out += &format!("{:<28} {:>9} {:>7} {:>11} {:>11} {:>9}\n", "step", "time s", "frames", "frames ms", "slowest ms", "RAM MB");
+        for m in &self.marks {
+            let wall = m.wall.unwrap_or_else(|| m.started.elapsed()).as_secs_f64();
+            out += &format!(
+                "{:<28} {:>9.2} {:>7} {:>11.1} {:>11.1} {:>9.1}\n",
+                m.name,
+                wall,
+                m.frames,
+                ms(m.total),
+                ms(m.slowest),
+                m.rss_kb as f64 / 1024.0
+            );
+        }
+        out += &format!("{:<28} {:>9} {:>7} {:>11} {:>11} {:>9.1}\n", "end", "", "", "", "", rss_anon_kb() as f64 / 1024.0);
+        out
     }
 
     /// Next key to type now, if any (respects <Wait>).
@@ -85,6 +177,11 @@ fn parse(s: &str) -> VecDeque<Step> {
                         ("DragHold", &[a, b, c, d]) => out.push_back(Step::Drag([a, b, c, d], false)),
                         _ => {}
                     }
+                    i += len + 1;
+                    continue;
+                }
+                n if n.starts_with("Mark ") => {
+                    out.push_back(Step::Mark(n[5..].trim().to_string()));
                     i += len + 1;
                     continue;
                 }

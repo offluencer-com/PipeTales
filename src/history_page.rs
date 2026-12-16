@@ -30,6 +30,11 @@ pub struct HistoryView {
     preview: Option<(String, String)>,
     /// How far the text is scrolled, in points.
     scroll: f32,
+    /// The height of every paragraph of the shown version: guessed at first,
+    /// measured once it has been on screen (a long scene is never laid out
+    /// whole), and for which width and font size.
+    heights: Vec<(f32, bool)>,
+    heights_for: (f32, f32),
     /// First row shown in the list.
     first_row: usize,
     pending: String,
@@ -54,6 +59,8 @@ impl HistoryView {
             selected: 0,
             preview: None,
             scroll: 0.0,
+            heights: Vec::new(),
+            heights_for: (0.0, 0.0),
             first_row: 0,
             pending: String::new(),
             many_devices,
@@ -223,6 +230,7 @@ impl HistoryView {
         if self.preview.as_ref().is_none_or(|(o, _)| *o != v.object) {
             let text = history.read(&v).unwrap_or_else(|e| format!("(this version cannot be read: {e})"));
             self.preview = Some((v.object.clone(), text));
+            self.heights.clear();
         }
         let width = text_width.min(right.width() - 80.0).max(120.0);
         let left = right.center().x - width / 2.0;
@@ -248,13 +256,39 @@ impl HistoryView {
             self.restore_rect = b;
         }
         painter.line_segment([pos2(left, text_top - 10.0), pos2(left + width, text_top - 10.0)], Stroke::new(1.0, t.row));
-        let text = self.preview.as_ref().map(|(_, s)| s.clone()).unwrap_or_default();
-        let galley = painter.layout(text, FontId::proportional(font_size), t.text, width);
+        let text = self.preview.as_ref().map(|(_, s)| s.as_str()).unwrap_or_default();
+        let font = FontId::proportional(font_size);
+        let row_h = painter.ctx().fonts_mut(|f| f.row_height(&font));
+        if self.heights_for != (width, font_size) || self.heights.len() != text.split('\n').count() {
+            self.heights_for = (width, font_size);
+            // a guess from the length: about half the font size per letter
+            let per_row = (width / (font_size * 0.47)).max(1.0);
+            self.heights = text.split('\n').map(|p| ((p.chars().count() as f32 / per_row).ceil().max(1.0) * row_h, false)).collect();
+        }
         // (the bottom 50 points stay free for the word counter)
         let bottom = right.bottom() - 50.0;
         let view_h = bottom - text_top;
-        self.scroll = self.scroll.min((galley.size().y - view_h + 20.0).max(0.0));
+        let total: f32 = self.heights.iter().map(|h| h.0).sum();
+        self.scroll = self.scroll.min((total - view_h + 20.0).max(0.0));
         let clip = painter.with_clip_rect(Rect::from_min_max(pos2(right.left(), text_top), pos2(right.right(), bottom)));
-        clip.galley(pos2(left, text_top - self.scroll), galley, t.text);
+        // only the paragraphs on screen are laid out and drawn
+        let mut y = text_top - self.scroll;
+        for (i, para) in text.split('\n').enumerate() {
+            if y > bottom {
+                break;
+            }
+            let (h, exact) = self.heights[i];
+            if !exact && y + h < text_top - view_h || exact && y + h < text_top {
+                y += h;
+                continue;
+            }
+            let galley = painter.layout(para.to_string(), font.clone(), t.text, width);
+            let h = galley.size().y.max(row_h);
+            self.heights[i] = (h, true);
+            if y + h >= text_top {
+                clip.galley(pos2(left, y), galley, t.text);
+            }
+            y += h;
+        }
     }
 }

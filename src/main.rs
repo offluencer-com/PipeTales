@@ -62,6 +62,8 @@ mod update;
 mod view;
 mod vim;
 mod zip;
+#[cfg(test)]
+mod bench;
 
 use std::path::PathBuf;
 
@@ -79,6 +81,8 @@ Space e  tree   ·   Space l  PDF   ·   Space l v  view PDF   ·   Space g  dai
 ";
 
 fn main() -> eframe::Result {
+    #[cfg(debug_assertions)]
+    let _ = script::START.set(std::time::Instant::now());
     let mut book = None;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {

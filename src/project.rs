@@ -702,6 +702,42 @@ pub enum SceneHeader {
     Break,
 }
 
+/// The scenes that mention the name of this character / place file
+/// ("Appears in"), with "Chapter  ›  Scene" labels. `open`: the open file
+/// and its text as it is in the editor. A name matches with a short ending
+/// too (Vladis, Vladisa, Vladisovih), as Serbian words change.
+pub fn scenes_mentioning(book: &Book, path: &Path, open: Option<(&Path, &str)>) -> Vec<(String, PathBuf)> {
+    let name = display_name(path, false);
+    let Some(first) = name.split_whitespace().find(|w| w.chars().count() >= 3 && !["House", "Kuća", "Kralj", "King"].contains(w)) else {
+        return Vec::new();
+    };
+    let n = first.chars().count();
+    let stem: String = if n > 4 { first.chars().take(n - 1).collect() } else { first.to_string() };
+    let stem_len = stem.chars().count();
+    let mut out = Vec::new();
+    for (chapter, scenes) in book.chapters() {
+        for scene in scenes {
+            let read;
+            let text = match open {
+                Some((f, t)) if f == scene.as_path() => t,
+                _ => {
+                    read = fs::read_to_string(&scene).unwrap_or_default();
+                    read.as_str()
+                }
+            };
+            // quick check first: most scenes do not have the stem at all
+            if !text.contains(stem.as_str()) {
+                continue;
+            }
+            let found = text.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(&stem) && w.chars().count() <= stem_len + 4);
+            if found {
+                out.push((format!("{chapter}  ›  {}", display_name(&scene, false)), scene));
+            }
+        }
+    }
+    out
+}
+
 /// The book a folder chosen in the system's window belongs to: the folder
 /// itself, or a book above it (someone picked `chapters` or a chapter). An
 /// empty folder is a new book. Any other folder is refused, so a wrong click

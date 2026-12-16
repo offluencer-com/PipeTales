@@ -19,16 +19,17 @@ use crate::zip;
 /// never has the real name.
 pub fn export(root: &Path, target: &Path) -> Result<usize, String> {
     let top = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Book".into());
-    let mut entries = vec![zip::Entry { name: format!("{top}/"), data: Vec::new(), time: mtime(root) }];
-    let mut files = 0;
-    add_dir(root, root, &top, target, &mut entries, &mut files)?;
     let part = target.with_extension("zip.part");
-    let result = (|| {
-        let mut out = std::io::BufWriter::new(fs::File::create(&part)?);
-        zip::write(&mut out, &entries)?;
-        std::io::Write::flush(&mut out)?;
-        out.get_ref().sync_all()?;
-        fs::rename(&part, target)
+    let mut files = 0;
+    let result = (|| -> Result<(), String> {
+        let file = fs::File::create(&part).map_err(|e| e.to_string())?;
+        let mut zip = zip::Writer::new(std::io::BufWriter::new(file));
+        zip.add(&zip::Entry { name: format!("{top}/"), data: Vec::new(), time: mtime(root) }).map_err(|e| e.to_string())?;
+        add_dir(root, root, &top, target, &mut zip, &mut files)?;
+        let mut out = zip.finish().map_err(|e| e.to_string())?;
+        std::io::Write::flush(&mut out).map_err(|e| e.to_string())?;
+        out.get_ref().sync_all().map_err(|e| e.to_string())?;
+        fs::rename(&part, target).map_err(|e| e.to_string())
     })();
     if let Err(e) = result {
         let _ = fs::remove_file(&part);
@@ -37,23 +38,25 @@ pub fn export(root: &Path, target: &Path) -> Result<usize, String> {
     Ok(files)
 }
 
-fn add_dir(root: &Path, dir: &Path, top: &str, target: &Path, out: &mut Vec<zip::Entry>, files: &mut usize) -> Result<(), String> {
+/// Adds the folder's files to the zip one by one (each is read, written
+/// and let go, so the book is never in memory whole).
+fn add_dir<W: std::io::Write>(root: &Path, dir: &Path, top: &str, target: &Path, out: &mut zip::Writer<W>, files: &mut usize) -> Result<(), String> {
     let mut list: Vec<_> = fs::read_dir(dir).map_err(|e| e.to_string())?.flatten().collect();
     list.sort_by_key(|e| e.file_name());
     for e in list {
         let path = e.path();
         let rel = path.strip_prefix(root).unwrap_or(&path);
-        if left_out(rel) || path == target {
+        if left_out(rel) || path == target || path == target.with_extension("zip.part") {
             continue;
         }
         let name = format!("{top}/{}", rel.to_string_lossy().replace('\\', "/"));
         let Ok(kind) = e.file_type() else { continue };
         if kind.is_dir() {
-            out.push(zip::Entry { name: format!("{name}/"), data: Vec::new(), time: mtime(&path) });
+            out.add(&zip::Entry { name: format!("{name}/"), data: Vec::new(), time: mtime(&path) }).map_err(|e| e.to_string())?;
             add_dir(root, &path, top, target, out, files)?;
         } else if kind.is_file() {
             let data = fs::read(&path).map_err(|err| format!("cannot read {}: {err}", rel.display()))?;
-            out.push(zip::Entry { name, data, time: mtime(&path) });
+            out.add(&zip::Entry { name, data, time: mtime(&path) }).map_err(|e| e.to_string())?;
             *files += 1;
         }
     }

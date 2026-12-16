@@ -223,9 +223,14 @@ fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = to.with_file_name(format!(".{name}.{}-{n}.backup-tmp", std::process::id()));
-    fs::copy(from, &tmp)?;
-    let time = fs::metadata(from)?.modified().unwrap_or_else(|_| SystemTime::now());
-    fs::File::options().write(true).open(&tmp)?.set_modified(time)?;
+    // read with a plain open, not fs::copy: on Windows CopyFile keeps the
+    // book's file locked while it copies, and saving it at that moment fails
+    let mut source = fs::File::open(from)?;
+    let time = source.metadata()?.modified().unwrap_or_else(|_| SystemTime::now());
+    let mut copy = fs::File::create(&tmp)?;
+    io::copy(&mut source, &mut copy)?;
+    copy.set_modified(time)?;
+    drop(copy);
     if fs::rename(&tmp, to).is_err() {
         // some network drives refuse rename-over
         let _ = fs::remove_file(to);

@@ -591,6 +591,17 @@ impl Vim {
     /// True when a key now starts a new command (Normal mode, nothing
     /// half typed): then Space is the start of a shortcut.
     /// (Never in Standard typing: there Space is always a space.)
+    /// `p` / `P` would put now (Normal mode with at most a count, or a
+    /// selection).
+    pub fn can_put(&self) -> bool {
+        !self.standard
+            && match self.mode {
+                Mode::Normal => self.pending.iter().all(char::is_ascii_digit),
+                Mode::Visual | Mode::VisualLine => true,
+                _ => false,
+            }
+    }
+
     pub fn is_idle(&self) -> bool {
         !self.standard && self.mode == Mode::Normal && self.pending.is_empty()
     }
@@ -656,8 +667,6 @@ impl Vim {
         buf.cursor = self.clamp_for_mode(buf, p);
     }
 
-    /// Text pasted from the system clipboard (Ctrl+V).
-    /// Mouse drag: select from `from` to `to` (Visual mode).
     /// The selected words, if a part of one paragraph is selected.
     pub fn selected_text(&self, buf: &Buffer) -> Option<String> {
         let (a, b, linewise) = self.selection(buf)?;
@@ -1473,6 +1482,14 @@ impl Vim {
             }
             _ => None,
         }
+    }
+
+    /// Text another program copied becomes what `p` puts (a whole line when
+    /// it ends with a line end, as Vim does).
+    pub fn use_clipboard(&mut self, text: String) {
+        let linewise = text.ends_with('\n');
+        let text = if linewise { text.trim_end_matches('\n').to_string() } else { text };
+        self.set_register(text, linewise);
     }
 
     fn set_register(&mut self, text: String, linewise: bool) {

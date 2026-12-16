@@ -139,10 +139,15 @@ The order of chapters and scenes is the order in the side tree (move items with
 ### Copy and paste
 
 - Drag with the mouse to select text, double-click to select a word, `Ctrl+A`
-  selects everything.
+  selects everything. While you drag, the text holds still; move past the top or
+  bottom edge and it runs on, slowly near the edge and faster further away. Let
+  go and the line glides back to the middle.
 - `Ctrl+C` copies, `Ctrl+X` cuts, `Ctrl+V` pastes (also over a selection).
+- Text copied in other programs (a browser, Word, a PDF) pastes as clean
+  paragraphs: Windows line ends, tabs and invisible characters are tidied, and
+  paragraphs separated by empty lines become one paragraph each.
 - The Vim way works too: `v`/`V` to select, `y` to copy (also to the system
-  clipboard), `d` to cut, `p` to paste.
+  clipboard), `d` to cut, `p` to paste (what you copied in another program, too).
 
 The bottom-right corner shows `words: N`, the number of words written in scenes
 today. Click it (or press `Space g`) to set a daily goal; the number turns green when
@@ -167,9 +172,12 @@ The history lives in the book (`.vwriter/history`), so it travels with the book.
 
 **Backup.** Choose a backup folder once (press `Space b`, or Settings › Backup &
 Sync › **Choose…**: your system's folder window opens): a USB disk, or the folder of Proton Drive, Dropbox or Google Drive, so the
-backup also goes to the cloud. PipeTales then copies the book there every time you
-close it, and whenever you press `Space b` or click the small sign left of the word
-counter. Only changed files are copied. Nothing in the backup is ever deleted: a
+backup also goes to the cloud. From then on, every time a file is saved it is copied
+there at once, in the background, so typing never waits. The whole book is checked
+again when you close PipeTales, and whenever you press `Space b` or click the small
+sign left of the word counter. Only changed files are copied. If the backup folder
+cannot be reached (the USB disk is out), you are told once, your text is still
+saved, and the backup tries again with the next save. Nothing in the backup is ever deleted: a
 file you removed from the book moves to `.vwriter/removed` inside the backup.
 
 The sign left of the word counter shows the backup: ✓ done, ○ no backup folder yet,

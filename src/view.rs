@@ -665,6 +665,9 @@ pub struct Editor<'a> {
     pub links: Vec<(Rect, PathBuf)>,
     /// Above a scene: its chapter's title, or a scene break (only shown).
     pub header: Option<&'a SceneHeader>,
+    /// Where the cursor's row is drawn: None for the middle of the window
+    /// (typewriter); while the mouse selects, the row stays where it is.
+    pub cursor_y: Option<f32>,
 }
 
 /// One paragraph of a sheet, placed in sheet coordinates (x from the left
@@ -790,7 +793,7 @@ impl Editor<'_> {
             Block::Text(g) => g.pos_from_cursor(TextLayout::cc(cur.col)),
             Block::Picture { .. } => Rect::from_min_size(Pos2::ZERO, vec2(0.0, self.layout.line_height())),
         };
-        let top = (area.center().y - cursor_rect.center().y).round();
+        let top = (self.cursor_y.unwrap_or(area.center().y) - cursor_rect.center().y).round();
         let mut todo = vec![(cur.line, top, first)];
 
         let mut y = top;
@@ -1288,6 +1291,37 @@ impl Pictures {
     }
 }
 
+/// Like `hit_test`, but below the last paragraph it gives the end of the
+/// text and above the first its start (dragging a selection there).
+pub fn hit_test_nearest(placed: &[Placed], pos: Pos2) -> Option<Pos> {
+    hit_test(placed, pos).or_else(|| {
+        let first = placed.iter().min_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))?;
+        let last = placed.iter().max_by(|a, b| a.rect.bottom().total_cmp(&b.rect.bottom()))?;
+        if pos.y >= last.rect.bottom() {
+            Some(Pos::new(last.line, last.galley.as_ref().map_or(0, |g| g.job.text.chars().count())))
+        } else if pos.y <= first.rect.top() {
+            Some(Pos::new(first.line, 0))
+        } else {
+            None // between paragraphs
+        }
+    })
+}
+
+/// The middle height of the row holding `pos` on screen, if it was drawn.
+pub fn row_y(placed: &[Placed], pos: Pos) -> Option<f32> {
+    let p = placed.iter().find(|p| p.line == pos.line)?;
+    match &p.galley {
+        Some(g) => Some(p.origin.y + g.pos_from_cursor(TextLayout::cc(pos.col)).center().y),
+        None => Some(p.rect.center().y),
+    }
+}
+
+/// How fast the text runs while the mouse selects past an edge, in rows a
+/// second: slowly near the edge, faster further away, never too fast.
+pub fn select_scroll_rows(past_edge: f32) -> f32 {
+    if past_edge <= 0.0 { 0.0 } else { (5.0 + past_edge / 150.0 * 25.0).min(30.0) }
+}
+
 /// Character column under a mouse click, if it hit a paragraph.
 pub fn hit_test(placed: &[Placed], pos: Pos2) -> Option<Pos> {
     // a paragraph under the pointer, else one at the same height (sheets
@@ -1481,7 +1515,26 @@ mod tests {
         let hit = hit_test(&placed, at).unwrap();
         assert_eq!(hit.line, 3);
         assert!(hit.col.abs_diff(col) <= 1, "clicked {col}, got {}", hit.col);
+        // the row of a place is found again (the text holds still while selecting)
+        let y = row_y(&placed, hit).unwrap();
+        assert!((y - at.y).abs() <= l.line_height() / 2.0);
+        // dragging below the text selects to its end, above it from its start
+        let end = hit_test_nearest(&placed, pos2(300.0, 50.0 + g.size().y + 40.0)).unwrap();
+        assert_eq!(end, Pos::new(3, LONG.chars().count()));
+        assert_eq!(hit_test_nearest(&placed, pos2(300.0, 10.0)).unwrap(), Pos::new(3, 0));
+        assert_eq!(hit_test(&placed, pos2(300.0, 10.0)), None, "a click there still hits nothing");
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn selecting_past_the_edge_runs_slowly_then_faster() {
+        assert_eq!(select_scroll_rows(0.0), 0.0);
+        assert_eq!(select_scroll_rows(-5.0), 0.0);
+        let near = select_scroll_rows(1.0);
+        assert!((5.0..6.0).contains(&near), "just past the edge: about 5 rows a second, got {near}");
+        assert!(select_scroll_rows(60.0) > near && select_scroll_rows(60.0) < 30.0);
+        assert_eq!(select_scroll_rows(150.0), 30.0);
+        assert_eq!(select_scroll_rows(5000.0), 30.0, "never faster than 30 rows a second");
     }
 
     #[test]

@@ -1,15 +1,17 @@
 [package]
 name = "pipetales"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 description = "Minimal, fast, vim-style writing app for novels"
 license = "MIT"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11", "clipboard"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rfd = "0.18.0"
+# reading what other programs copied (Vim `p`); egui already brings it along
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 # zip files (export / import a book), both already used by the picture code
 miniz_oxide = "0.9"
 crc32fast = "1.5"

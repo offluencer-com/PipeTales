@@ -83,6 +83,97 @@ pub fn run(book_root: &Path, folder: &Path) -> Result<Report, String> {
     Ok(report)
 }
 
+/// Copies one file of the book into the backup (after it was saved).
+/// Returns whether it was copied. A book that was never backed up gets a
+/// full backup first, so the copy is never just a few loose files.
+pub fn copy_one(book_root: &Path, folder: &Path, path: &Path) -> Result<bool, String> {
+    let target = target_of(book_root, folder);
+    if target.starts_with(book_root) || book_root.starts_with(&target) {
+        return Err("backup stopped: choose a backup folder outside the book".into());
+    }
+    let Ok(rel) = path.strip_prefix(book_root) else { return Ok(false) };
+    if rel.starts_with(BUILD) || !path.is_file() {
+        return Ok(false);
+    }
+    if !target.join(CHAPTERS).is_dir() {
+        return run(book_root, folder).map(|_| true);
+    }
+    let to = target.join(rel);
+    // the same bytes: nothing to do (size and time are not enough here: a
+    // letter changed in the same second keeps both)
+    if fs::metadata(&to).is_ok_and(|m| fs::metadata(path).is_ok_and(|n| n.len() == m.len()))
+        && fs::read(path).ok() == fs::read(&to).ok()
+    {
+        return Ok(false);
+    }
+    copy_file(path, &to).map_err(|e| format!("backup failed at {}: {e}", rel.display()))?;
+    Ok(true)
+}
+
+/// Copies files to the backup as soon as they are saved, in a thread of its
+/// own, so writing never waits for the disk (or a slow USB stick or cloud
+/// folder). It sleeps while there is nothing to copy.
+pub struct Live {
+    pub book_root: PathBuf,
+    pub folder: PathBuf,
+    tx: std::sync::mpsc::Sender<PathBuf>,
+    rx: std::sync::mpsc::Receiver<Result<bool, String>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Live {
+    pub fn start(book_root: &Path, folder: &Path, wake: impl Fn() + Send + 'static) -> Live {
+        let (tx, jobs) = std::sync::mpsc::channel::<PathBuf>();
+        let (done, rx) = std::sync::mpsc::channel();
+        let (root, dir) = (book_root.to_path_buf(), folder.to_path_buf());
+        let thread = std::thread::spawn(move || {
+            // ends when the app lets go of `Live` (another book, or closing)
+            while let Ok(first) = jobs.recv() {
+                // several saves in a row: each file once
+                let mut paths = vec![first];
+                while let Ok(p) = jobs.try_recv() {
+                    if !paths.contains(&p) {
+                        paths.push(p);
+                    }
+                }
+                for p in paths {
+                    let _ = done.send(copy_one(&root, &dir, &p));
+                }
+                wake();
+            }
+        });
+        Live { book_root: book_root.to_path_buf(), folder: folder.to_path_buf(), tx, rx, thread }
+    }
+
+    /// Lets the copies still waiting finish (when the app closes), so no
+    /// half-copied file is left in the backup.
+    pub fn finish(self) {
+        let Live { tx, thread, .. } = self;
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    /// Copy this file soon.
+    pub fn saved(&self, path: &Path) {
+        let _ = self.tx.send(path.to_path_buf());
+    }
+
+    /// Results since the last look: copied anything, and the last error.
+    pub fn results(&self) -> (bool, Option<String>) {
+        let (mut copied, mut error) = (false, None);
+        while let Ok(r) = self.rx.try_recv() {
+            match r {
+                Ok(c) => {
+                    copied |= c;
+                    error = None;
+                }
+                Err(e) => error = Some(e),
+            }
+        }
+        (copied, error)
+    }
+}
+
 /// All files and folders under `root`, as paths relative to it. Leaves out
 /// `build/`, half-written temporary files and (in the backup) `.vwriter/removed`.
 fn walk(root: &Path, in_backup: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
@@ -128,7 +219,10 @@ fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
         fs::create_dir_all(dir)?;
     }
     let name = to.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let tmp = to.with_file_name(format!(".{name}.backup-tmp"));
+    // a name of its own: the copy after a save and a full backup may run at once
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = to.with_file_name(format!(".{name}.{}-{n}.backup-tmp", std::process::id()));
     fs::copy(from, &tmp)?;
     let time = fs::metadata(from)?.modified().unwrap_or_else(|_| SystemTime::now());
     fs::File::options().write(true).open(&tmp)?.set_modified(time)?;
@@ -170,6 +264,93 @@ mod tests {
         fs::create_dir_all(book.root.join(BUILD)).unwrap();
         fs::write(book.root.join(BUILD).join("book.pdf"), "pdf").unwrap();
         book
+    }
+
+    #[test]
+    fn a_saved_file_goes_to_the_backup_at_once() {
+        let tmp = temp_dir("backup-live");
+        let book = book(&tmp);
+        let folder = tmp.join("usb");
+        let scene = book.root.join("chapters/Polazak/Jutro.txt");
+        let copy = target_of(&book.root, &folder).join("chapters/Polazak/Jutro.txt");
+        // never backed up before: the whole book is copied first
+        assert!(copy_one(&book.root, &folder, &scene).unwrap());
+        assert!(target_of(&book.root, &folder).join("dedication.txt").is_file());
+        // a change: only that file; nothing changed: nothing copied
+        std::thread::sleep(Duration::from_millis(10));
+        fs::write(&scene, "Kao krivac pred sudom, na sjeveru.\n").unwrap();
+        assert!(copy_one(&book.root, &folder, &scene).unwrap());
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "Kao krivac pred sudom, na sjeveru.\n");
+        assert!(!copy_one(&book.root, &folder, &scene).unwrap());
+        // one letter changed at once: same size, same second, still copied
+        fs::write(&scene, "Kao krivac pred sudom, na sjeveru!\n").unwrap();
+        assert!(copy_one(&book.root, &folder, &scene).unwrap());
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "Kao krivac pred sudom, na sjeveru!\n");
+        // the build folder and files outside the book are never copied
+        assert!(!copy_one(&book.root, &folder, &book.root.join("build/book.pdf")).unwrap());
+        assert!(!copy_one(&book.root, &folder, &tmp.join("elsewhere.txt")).unwrap());
+        // a backup folder inside the book is refused
+        assert!(copy_one(&book.root, &book.root.join("ideas"), &scene).is_err());
+        // no temporary files are left behind
+        let left: Vec<_> = fs::read_dir(copy.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with("-tmp")).collect();
+        assert!(left.is_empty());
+    }
+
+    #[test]
+    fn the_backup_thread_copies_while_writing_goes_on() {
+        let tmp = temp_dir("backup-thread");
+        let book = book(&tmp);
+        let folder = tmp.join("cloud");
+        run(&book.root, &folder).unwrap();
+        let scene = book.root.join("chapters/Polazak/Jutro.txt");
+        let copy = target_of(&book.root, &folder).join("chapters/Polazak/Jutro.txt");
+        let woke = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let w = woke.clone();
+        let live = Live::start(&book.root, &folder, move || {
+            w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        // many saves in a row, while a full backup runs too: the last text wins, no errors
+        let full = {
+            let (root, folder) = (book.root.clone(), folder.clone());
+            std::thread::spawn(move || (0..20).map(|_| run(&root, &folder)).all(|r| r.is_ok()))
+        };
+        for i in 0..50 {
+            fs::write(&scene, format!("verzija {i}\n")).unwrap();
+            live.saved(&scene);
+        }
+        assert!(full.join().unwrap(), "a full backup at the same time never fails");
+        let mut error = None;
+        for _ in 0..300 {
+            let (_, e) = live.results();
+            error = error.or(e);
+            if fs::read_to_string(&copy).is_ok_and(|t| t == "verzija 49\n") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            live.saved(&scene);
+        }
+        assert_eq!(error, None);
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "verzija 49\n");
+        // closing: what was saved last is copied before the app goes
+        fs::write(&scene, "zadnja rečenica\n").unwrap();
+        live.saved(&scene);
+        let woke_before = woke.load(std::sync::atomic::Ordering::SeqCst);
+        live.finish();
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "zadnja rečenica\n");
+        assert!(woke.load(std::sync::atomic::Ordering::SeqCst) > woke_before);
+        assert!(woke.load(std::sync::atomic::Ordering::SeqCst) > 0, "the window is woken to show it");
+        // a folder that cannot be written: an error, and writing is not stopped
+        let bad = Live::start(&book.root, &tmp.join("ne/postoji/\0"), || {});
+        bad.saved(&scene);
+        let mut err = None;
+        for _ in 0..300 {
+            if let (_, Some(e)) = bad.results() {
+                err = Some(e);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(err.is_some());
     }
 
     #[test]

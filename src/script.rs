@@ -6,6 +6,7 @@
 //!                                       <RClick 120 40> right-clicks,
 //!                                       <Drag 20 100 20 300> drags and lets go,
 //!                                       <DragHold …> drags and keeps holding
+//!                                       (in the text: every frame, till <Release>)
 //!                                       <Mark name> starts a measured step
 //! VWRITER_TEST_SHOT=/path/shot.png      save a screenshot afterwards and quit
 //!
@@ -26,6 +27,8 @@ pub enum Step {
     /// from, to, and whether the button is let go at the end
     Drag([f32; 4], bool),
     Wait,
+    /// lets go of a held mouse button
+    Release,
     Mark(String),
 }
 
@@ -182,6 +185,11 @@ fn parse(s: &str) -> VecDeque<Step> {
                 }
                 n if n.starts_with("Mark ") => {
                     out.push_back(Step::Mark(n[5..].trim().to_string()));
+                    i += len + 1;
+                    continue;
+                }
+                "Release" => {
+                    out.push_back(Step::Release);
                     i += len + 1;
                     continue;
                 }

@@ -504,3 +504,36 @@ fn bold_and_italic_in_standard_typing() {
     }
     assert_eq!(buf.to_text(), "Rekao je **glasno**.\n");
 }
+
+#[test]
+fn p_puts_what_another_program_copied() {
+    let put = |text: &str, clip: &str, ks: &str| {
+        let mut buf = Buffer::from_text(text);
+        let mut vim = Vim::new();
+        let mut actions = Vec::new();
+        assert!(vim.can_put());
+        vim.use_clipboard(clip.to_string());
+        for k in keys(ks) {
+            vim.handle_key(&mut buf, &mut OneRowPerLine, k, &mut actions);
+        }
+        buf.to_text().trim_end_matches('\n').to_string()
+    };
+    // words go after the cursor, a whole line (ends with Enter) below it
+    assert_eq!(put("ab", "XY", "p"), "aXYb");
+    assert_eq!(put("prvi\ndrugi", "novi red\n", "p"), "prvi\nnovi red\ndrugi");
+    assert_eq!(put("prvi\ndrugi", "novi red\n", "P"), "novi red\nprvi\ndrugi");
+    // over a selection
+    assert_eq!(put("abc", "Z", "vlp"), "Zc");
+
+    // `p` takes the clipboard only when it would put now: not while typing,
+    // after an operator or in a half-typed command (`dp`, `fp`)
+    let mut vim = Vim::new();
+    let mut buf = Buffer::from_text("abc");
+    let mut actions = Vec::new();
+    for (ks, ok) in [("", true), ("3", true), ("d", false), ("<Esc>f", false), ("<Esc>i", false), ("<Esc>v", true)] {
+        for k in keys(ks) {
+            vim.handle_key(&mut buf, &mut OneRowPerLine, k, &mut actions);
+        }
+        assert_eq!(vim.can_put(), ok, "after {ks:?}");
+    }
+}

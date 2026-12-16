@@ -97,6 +97,11 @@ pub struct App {
     header: Option<project::SceneHeader>,
     /// Steady typing fades the tree and the counter away.
     focus: crate::focus::Focus,
+    /// The system clipboard (for Vim's `p`), and the last text this app
+    /// copied: when the clipboard holds something else, another program
+    /// copied it.
+    clipboard: crate::clip::SystemClipboard,
+    last_yank: String,
     /// What was looked for last (the Find page starts with it).
     last_find: String,
     /// The texts before the last Replace, for its Undo.
@@ -122,6 +127,15 @@ pub struct App {
     settings_rect: Rect,
     /// Where a mouse drag started in the text (for selecting with the mouse).
     drag_from: Option<(Pos2, Pos)>,
+    /// While the mouse button is held in the text: where the cursor's row
+    /// stays on screen (the text does not jump to the middle under the mouse).
+    hold_y: Option<f32>,
+    /// After letting go: the row glides back to the middle from here.
+    settle: Option<(f32, std::time::Instant)>,
+    /// The last frame of a mouse selection (to scroll by time, not by frame).
+    drag_tick: Option<std::time::Instant>,
+    /// Rows still to run past the edge (less than one).
+    drag_rows: f32,
     scroll_acc: f32,
     /// Book title and author (from book.txt), shown at the top of the tree.
     title: String,
@@ -140,10 +154,17 @@ pub struct App {
     backup_job: Option<BackupJob>,
     /// The last backup failed with this message.
     backup_error: Option<String>,
+    /// Copies every saved file to the backup folder at once (see backup::Live).
+    live_backup: Option<backup::Live>,
+    /// To wake the window when something finished in the background.
+    egui_ctx: egui::Context,
     /// The backup icon next to the word counter.
     backup_rect: Rect,
     #[cfg(debug_assertions)]
     script: Option<crate::script::Script>,
+    /// Script mode: where a <DragHold> keeps the mouse button down.
+    #[cfg(debug_assertions)]
+    script_hold: Option<Pos2>,
     #[cfg(debug_assertions)]
     shot_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -233,6 +254,8 @@ impl App {
             placed: Vec::new(),
             header: None,
             focus: Default::default(),
+            clipboard: Default::default(),
+            last_yank: String::new(),
             last_find: String::new(),
             find_undo: None,
             counter_rect: Rect::NOTHING,
@@ -247,6 +270,10 @@ impl App {
             update_rect: Rect::NOTHING,
             settings_rect: Rect::NOTHING,
             drag_from: None,
+            hold_y: None,
+            settle: None,
+            drag_tick: None,
+            drag_rows: 0.0,
             scroll_acc: 0.0,
             title: String::new(),
             author: String::new(),
@@ -258,9 +285,13 @@ impl App {
             device,
             backup_job: None,
             backup_error: None,
+            live_backup: None,
+            egui_ctx: cc.egui_ctx.clone(),
             backup_rect: Rect::NOTHING,
             #[cfg(debug_assertions)]
             script: crate::script::Script::from_env(),
+            #[cfg(debug_assertions)]
+            script_hold: None,
             #[cfg(debug_assertions)]
             shot_done: Default::default(),
         };
@@ -404,6 +435,7 @@ impl App {
                     if self.file.as_deref() == Some(p.as_path()) {
                         self.reload_open_file();
                     }
+                    self.back_up_saved(&p);
                 }
                 BoardEvent::Reordered => self.tree.refresh(&self.book),
                 BoardEvent::Message(m) => self.say(m),
@@ -448,9 +480,11 @@ impl App {
             Ok(()) => {
                 self.saved_version = self.buf.version;
                 self.file_mtime = mtime(f);
+                let f = f.clone();
                 if f.ends_with(project::BOOK_FILE) {
                     self.read_book_info();
                 }
+                self.back_up_saved(&f);
             }
             Err(e) => {
                 let msg = format!("ERROR while saving: {e}");
@@ -791,6 +825,14 @@ impl App {
                 return self.find_events(events, ctx);
             }
             Page::Text => {}
+        }
+        // `p` puts what another program copied, if that is newer than our own yank
+        if matches!(k.key, Key::Char('p' | 'P')) && !k.ctrl && self.vim.can_put()
+            && let Some(text) = self.clipboard.read()
+            && text != self.last_yank
+        {
+            self.vim.use_clipboard(crate::clip::clean(&text));
+            self.last_yank = text;
         }
         let mut actions = Vec::new();
         self.vim.handle_key(&mut self.buf, layout, k, &mut actions);
@@ -1290,7 +1332,48 @@ impl App {
         self.backup_job = Some(BackupJob { rx, thread });
     }
 
+    /// A file was saved: copy it to the backup folder in the background.
+    fn back_up_saved(&mut self, path: &Path) {
+        let Some(folder) = self.config.backup.clone() else { return };
+        #[cfg(debug_assertions)]
+        if self.script.is_some() && std::env::var_os("VWRITER_TEST_BACKUP").is_none() {
+            return; // automatic window tests: no backup unless asked
+        }
+        let stale = self.live_backup.as_ref().is_none_or(|l| l.book_root != self.book.root || l.folder != folder);
+        if stale {
+            let ctx = self.egui_ctx.clone();
+            self.live_backup = Some(backup::Live::start(&self.book.root, &folder, move || ctx.request_repaint()));
+        }
+        if let Some(live) = &self.live_backup {
+            live.saved(path);
+        }
+    }
+
+    /// Results of the copies made after saving.
+    fn poll_live_backup(&mut self) {
+        let Some(live) = &self.live_backup else { return };
+        let (copied, error) = live.results();
+        match error {
+            Some(e) => {
+                // said once, writing goes on; the next save tries again
+                if self.backup_error.as_deref() != Some(e.as_str()) {
+                    // short: the reason without the system's error number
+                    let why = e.split(" (os error").next().unwrap_or(&e);
+                    self.say(format!("your text is saved, but the backup failed: {why}"));
+                }
+                self.backup_error = Some(e);
+            }
+            None if copied => {
+                self.backup_error = None;
+                // in memory only: the settings file is written when the app closes
+                self.config.last_backup = Some((history::now(), self.book.root.clone()));
+            }
+            None => {}
+        }
+    }
+
     fn poll_backup(&mut self) {
+        self.poll_live_backup();
         let Some(job) = &self.backup_job else { return };
         let result = match job.rx.try_recv() {
             Err(TryRecvError::Empty) => return,
@@ -1327,6 +1410,9 @@ impl App {
     fn backup_on_exit(&mut self) {
         if let Some(job) = self.backup_job.take() {
             let _ = job.thread.join();
+        }
+        if let Some(live) = self.live_backup.take() {
+            live.finish();
         }
         if let Some(folder) = self.config.backup.clone() {
             #[cfg(debug_assertions)]
@@ -1425,7 +1511,10 @@ impl App {
             }
             Action::FocusText => self.tree.focused = false,
             Action::Backup => self.start_backup(ctx),
-            Action::Yank(text) => ctx.copy_text(text),
+            Action::Yank(text) => {
+                self.last_yank = text.clone();
+                ctx.copy_text(text);
+            }
             Action::Message(m) => self.say(m),
             Action::SetGoal(g) => {
                 self.config.goal = g;
@@ -1521,6 +1610,7 @@ impl App {
                             }
                             old
                         };
+                        self.back_up_saved(&path);
                         undo.push((path, old));
                         places += n;
                         files += 1;
@@ -1540,6 +1630,8 @@ impl App {
                             self.buf.set_text(&old);
                         } else if let Err(e) = stats::write_atomic(&path, old.as_bytes()) {
                             self.say(format!("ERROR while undoing in {}: {e}", path.display()));
+                        } else {
+                            self.back_up_saved(&path);
                         }
                     }
                     self.save();
@@ -1613,6 +1705,8 @@ impl App {
     }
 
     fn paste(&mut self, text: &str) {
+        let cleaned = crate::clip::clean(text);
+        let text = cleaned.as_str();
         if let Some(p) = self.popup.as_mut() {
             p.paste(text);
         } else if let Some(i) = self.goal_input.as_mut() {
@@ -1631,6 +1725,72 @@ impl App {
             p.paste(text);
         } else if self.file.is_some() {
             self.vim.paste_text(&mut self.buf, text);
+        }
+    }
+
+    /// The mouse in the text: click to place the cursor, drag to select (the
+    /// text holds still; past the top or bottom it runs, slowly near the
+    /// edge), double click selects a word.
+    #[allow(clippy::too_many_arguments)]
+    fn text_pointer(&mut self, pos: Option<Pos2>, pressed: bool, down: bool, double: bool, editor_area: Rect, layout: &mut TextLayout, ctx: &egui::Context) {
+        let in_text = |app: &Self, p: Pos2| {
+            matches!(app.page, Page::Text)
+                && app.popup.is_none()
+                && app.file.is_some()
+                && editor_area.contains(p) && !app.counter_rect.contains(p) && !(app.tree.open && app.tree_rect.contains(p))
+        };
+        let now = std::time::Instant::now();
+        if let Some(pos) = pos {
+            if pressed && in_text(self, pos) {
+                self.drag_from = view::hit_test(&self.placed, pos).map(|at| (pos, at));
+                // the row under the mouse stays where it is while the button is down
+                self.hold_y = self.drag_from.and_then(|(_, at)| view::row_y(&self.placed, at));
+                self.settle = None;
+                self.drag_tick = Some(now);
+            } else if down
+                && let Some((start, from)) = self.drag_from
+                && start.distance(pos) > 4.0
+            {
+                // past the top or bottom edge the text runs, by time, slowly near the edge
+                let dt = self.drag_tick.map_or(0.0, |t| (now - t).as_secs_f32().min(0.05));
+                self.drag_tick = Some(now);
+                let edge = 28.0;
+                let (top, bottom) = (editor_area.top() + edge, editor_area.bottom() - edge);
+                let past = if pos.y > bottom { pos.y - bottom } else if pos.y < top { pos.y - top } else { 0.0 };
+                // the row under the pointer (or at the edge) ends the selection
+                let probe = pos2(pos.x, pos.y.clamp(top, bottom));
+                if let Some(to) = view::hit_test_nearest(&self.placed, probe) {
+                    self.tree.focused = false;
+                    self.vim.select(&mut self.buf, from, to);
+                    self.hold_y = view::row_y(&self.placed, to).or(self.hold_y);
+                }
+                if past == 0.0 {
+                    self.drag_rows = 0.0;
+                } else {
+                    // whole rows, by time: the same speed on a slow or fast screen
+                    self.drag_rows += past.signum() * view::select_scroll_rows(past.abs()) * dt;
+                    let n = self.drag_rows.trunc();
+                    if n != 0.0 {
+                        self.drag_rows -= n;
+                        self.vim.scroll(&mut self.buf, layout, n.abs() as usize, n > 0.0);
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            if double
+                && in_text(self, pos)
+                && let Some(at) = view::hit_test(&self.placed, pos)
+            {
+                self.vim.select_word(&mut self.buf, at);
+            }
+        }
+        if !down {
+            // let go: the row glides back to the middle
+            if let Some(y) = self.hold_y.take() {
+                self.settle = Some((y, now));
+            }
+            self.drag_from = None;
+            self.drag_tick = None;
         }
     }
 
@@ -1749,30 +1909,7 @@ impl App {
             let events = p.pointer(pos, pressed, down);
             self.settings_events(events, ctx);
         }
-        let in_text = |app: &Self, p: Pos2| {
-            matches!(app.page, Page::Text)
-                && app.popup.is_none()
-                && app.file.is_some()
-                && editor_area.contains(p) && !app.counter_rect.contains(p) && !(app.tree.open && app.tree_rect.contains(p))
-        };
-        if let Some(pos) = pos.filter(|&p| in_text(self, p)) {
-            if pressed {
-                self.drag_from = view::hit_test(&self.placed, pos).map(|at| (pos, at));
-            } else if down
-                && let Some((start, from)) = self.drag_from
-                && start.distance(pos) > 4.0
-                && let Some(to) = view::hit_test(&self.placed, pos)
-            {
-                self.tree.focused = false;
-                self.vim.select(&mut self.buf, from, to);
-            }
-            if double && let Some(at) = view::hit_test(&self.placed, pos) {
-                self.vim.select_word(&mut self.buf, at);
-            }
-        }
-        if !down {
-            self.drag_from = None;
-        }
+        self.text_pointer(pos, pressed, down, double, editor_area, layout, ctx);
 
         for f in dropped {
             if let Page::Map(_) = self.page {
@@ -1925,8 +2062,12 @@ impl App {
 
     /// Debug builds only: replay test keys and take a screenshot (see script.rs).
     #[cfg(debug_assertions)]
-    fn run_script(&mut self, ctx: &egui::Context, layout: &mut TextLayout) {
+    fn run_script(&mut self, ctx: &egui::Context, layout: &mut TextLayout, area: Rect) {
         use std::sync::atomic::Ordering;
+        // a held mouse button stays held, frame after frame (also while waiting)
+        if let Some(p) = self.script_hold {
+            self.text_pointer(Some(p), false, true, false, area, layout, ctx);
+        }
         let Some(script) = self.script.as_mut() else { return };
         script.frames += 1;
         if script.frames < 3 {
@@ -1952,10 +2093,23 @@ impl App {
                 crate::script::Step::Drag([x1, y1, x2, y2], let_go) => {
                     let (a, b) = (pos2(x1, y1), pos2(x2, y2));
                     self.tree_pointer(a, true, true, false, ctx);
+                    self.text_pointer(Some(a), true, true, false, area, layout, ctx);
                     self.tree_pointer(a.lerp(b, 0.5), false, true, false, ctx);
+                    self.text_pointer(Some(a.lerp(b, 0.5)), false, true, false, area, layout, ctx);
                     self.tree_pointer(b, false, true, false, ctx);
+                    self.text_pointer(Some(b), false, true, false, area, layout, ctx);
                     if let_go {
                         self.tree_pointer(b, false, false, false, ctx);
+                        self.text_pointer(Some(b), false, false, false, area, layout, ctx);
+                    } else {
+                        self.script_hold = Some(b);
+                    }
+                    continue;
+                }
+                crate::script::Step::Release => {
+                    if let Some(b) = self.script_hold.take() {
+                        self.tree_pointer(b, false, false, false, ctx);
+                        self.text_pointer(Some(b), false, false, false, area, layout, ctx);
                     }
                     continue;
                 }
@@ -2057,6 +2211,16 @@ impl App {
                 appears: &self.appears,
                 links: Vec::new(),
                 header: self.header.as_ref(),
+                cursor_y: self.hold_y.or_else(|| {
+                    let (from, at) = self.settle?;
+                    let t = at.elapsed().as_secs_f32() / 0.2;
+                    if t >= 1.0 {
+                        return None;
+                    }
+                    painter.ctx().request_repaint();
+                    let eased = 1.0 - (1.0 - t).powi(3);
+                    Some(from + (area.center().y - from) * eased)
+                }),
             };
             self.placed = editor.draw(&self.buf, self.vim.mode, selection, area);
             self.links = editor.links;
@@ -2317,7 +2481,7 @@ impl App {
 
         self.handle_input(&ctx, &mut layout, area);
         #[cfg(debug_assertions)]
-        self.run_script(&ctx, &mut layout);
+        self.run_script(&ctx, &mut layout, area);
         // the tree may have opened or closed: recompute the text area
         let tree_w = self.tree_width(full.width());
         self.tree_rect = Rect::from_min_size(full.min, vec2(tree_w, full.height()));

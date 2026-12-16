@@ -35,6 +35,7 @@ mod app;
 mod archive;
 mod backup;
 mod buffer;
+mod clip;
 mod compile;
 mod emphasis;
 mod find;

@@ -17,7 +17,7 @@ use crate::net;
 const REPO: &str = "offluencer-com/PipeTales";
 
 /// Name of the program file in a GitHub release, for this system.
-/// (Releases also carry the old `vwriter-…` names, which Vwriter 0.4–0.5 look for.)
+/// (Up to 0.6.1 releases also carried the old `vwriter-…` names for Vwriter 0.4–0.5.)
 pub const ASSET: &str = if cfg!(windows) { "pipetales-windows-x86_64.exe" } else { "pipetales-linux-x86_64" };
 
 #[derive(Clone, Debug, PartialEq)]

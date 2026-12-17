@@ -211,7 +211,7 @@ can be changed in Settings › Keys.
 | `Space w` / `:w` | `Ctrl+S` | save |
 | `Space q` / `:q` | `Ctrl+Q` | quit |
 | `Space o` | `Ctrl+O` | open another book |
-| `Space p` | `Ctrl+Shift+B` | plot board |
+| `Space p` | `Ctrl+Shift+B` | plot page |
 | `Space m` | `Ctrl+Shift+M` | map |
 | `Space h` | `Ctrl+Shift+H` | history of the open file (older versions) |
 | `Space b` | `Ctrl+Shift+S` | back up the book now |
@@ -308,31 +308,124 @@ as plain text (the text is still plain and you edit it the same way):
 - at the bottom, **Appears in** / **Scenes set here** lists every scene that
   mentions the name. Click one to open it.
 
-## Plot board
+## Plot page
 
-`Space p` shows every chapter as a column and every scene as a card: its name,
-point of view, status, a one-line summary and its words.
+`Space p` opens the plot page. It has two views, **Grid** and **Timeline**
+(switch at the top, or with `Tab`).
+
+### Grid
+
+The whole book as one table. Every scene is a row
+(in book order, under its chapter), and every **plot line** is a column: the main
+story, a mystery, a romance, a character's arc. Its idea comes from how novelists
+plan on paper: J. K. Rowling's hand-drawn grid for *Order of the Phoenix*, Joseph
+Heller's chart for *Catch-22*, Tolkien's tables of who is where on which day.
+
+- **`+ plot line`** (or `n`) adds a plot line: a name and a colour.
+- **Click a cell** to put that scene in that plot line. Click it again (or
+  double-click) to write one short line: what happens to this plot line here.
+- A scene can be in as many plot lines as it needs.
+- **Right-click** anything for its menu: a cell (role, write, take out), a scene
+  (point of view, status, summary), a plot line's name (rename, colour, main
+  idea, move, delete).
+- **Roles** mark the promises a book makes: a *setup* (a gun on the wall), a
+  *clue*, a *red herring* and a *payoff*. They show as small tags in the cell.
+- Double-click a plot line's name (or choose *Show only this plot line*) to see
+  **only that plot line**, from start to end, as a list of its lines: read it
+  like a short story.
+- **Chapters fold**: click a chapter (or `c`) to fold it into one row, which
+  still shows how many of its scenes each plot line has; *fold all* (or `C`)
+  folds every chapter. The chapter of the scene you are writing stays open.
+
+The page also notices, quietly, at the top right:
+
+- a plot line that has rested for many scenes (a dashed mark in its column
+  shows the gap);
+- setups that have no payoff after them;
+- scenes in no plot line.
+
+Click a note to jump to the place.
 
 | Key | |
 |-----|-|
-| `h j k l` | move between cards |
-| `Enter` | open the scene |
-| `s` / `S` | next / previous status: idea → draft → revised → done |
-| `p` | point of view character |
-| `e` | one-line summary |
+| `h j k l`, arrows | move between cells |
+| `Enter` | on a cell: write its line; on a scene: open it |
+| `a` / `x` | put the scene in the plot line / take it out |
+| `r` | role: setup → clue → red herring → payoff → none |
+| `m` | the menu of the cell |
+| `f` | only this plot line (`Esc` back) |
+| `n` / `R` | new plot line / rename it |
+| `H` / `L` | move the plot line left / right |
+| `s` / `S`, `p`, `e` | status, point of view, summary of the scene |
+| `o` | open the scene |
 | `J` / `K` | move the scene down / up (the order of the book changes too) |
+| `c` / `C` | fold the chapter / all chapters (again: open) |
+| `Tab` | grid ↔ timeline |
+| `u`, `Ctrl+Z` | undo |
 | `Esc`, `q`, `Space p` | close |
 
-The notes are kept at the top of the scene file, as lines that start with `%%`:
+### Timeline
+
+When things happen in the story, left to right. Each plot line is a lane, and
+each moment is one column: scenes in the same column happen at the same time.
+
+- **Write when a scene happens** (`Enter`, or double-click its card): in your own
+  words and any calendar — "Day 3", "Year 412 of the Second Age", "300 years
+  before". Nothing asks for a date. Type the same words as another moment and
+  the scene joins it.
+- **Drag a card** to another moment (the same time) or between two moments (a
+  new one); at *← earlier* and *later →* the story's time grows into the past
+  or the future. `H` / `L` do the same from the keyboard.
+- **Branches draw themselves.** The "now" line is the longest run of scenes
+  that come in the same order in the book and in the story. A scene read in
+  one place but happening long before grows an arc from where it is read into
+  the past: a *flashback*, or *before the story* when it comes before
+  everything. One happening later is a *flash-forward*.
+- A scene with no time yet gets a **guessed place** from the book order and is
+  drawn hollow, so a guess never looks like a choice. `x` sends a scene back
+  to its guess.
+- **Landmarks** (`m`, or right-click › *Add a landmark here*) are moments every
+  plot line shares — a full moon, a battle, a feast — drawn as a line across
+  all lanes.
+- **Reading path** (top right, or `r`) draws a line through the scenes in the
+  order the reader meets them, and numbers the cards.
+- A scene in several plot lines sits in the lane of the first one, with a dot
+  in the others.
+
+| Key | |
+|-----|-|
+| `h` / `l` | earlier / later card in the lane |
+| `j` / `k` | the lane below / above |
+| `H` / `L` | move the scene earlier / later |
+| `Enter`, `e` | write when it happens |
+| `x` | back to a guessed place |
+| `m` | a landmark at this moment |
+| `r` | reading path on / off |
+| `o` | open the scene |
+
+### Where it is kept
+
+Nothing is ever written into your text. The plot lines of the book are in
+`plots.txt`, and the notes of each scene sit in a small hidden file beside it
+(`Polazak.txt` → `.Polazak.plot.txt`). It follows the scene when you rename,
+move, copy or delete it in the tree, and it is not counted as words or printed.
 
 ```
-%% pov: Vladis
-%% status: draft
-%% summary: Vladis leaves home and sees snow for the first time.
+pov: Vladis
+status: draft
+summary: Vladis leaves home and sees snow for the first time.
+when: Day 1, dawn
+at: 1
+plot: Exile | setup | the letter with no name
+plot: Mira | Mira watches him go
 ```
 
-They are shown small and faint in the editor, and they are never counted as words
-or printed in the PDF.
+`at:` is the scene's place on the timeline; it only sets the order, and
+dragging writes it. The landmarks are in `timeline.txt`
+(`mark: Full moon | at: 12`).
+
+Books from older versions kept these notes as `%%` lines at the top of a scene.
+They are moved into the hidden file the first time the book is opened.
 
 ## Map
 

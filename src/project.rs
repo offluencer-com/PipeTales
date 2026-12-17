@@ -486,6 +486,9 @@ pub fn rename(book: &Book, path: &Path, raw_name: &str) -> Result<PathBuf, Strin
     }
     let names = names_in_order(dir);
     fs::rename(path, &new_path).map_err(|e| e.to_string())?;
+    if !is_dir {
+        carry_notes(path, &new_path, false);
+    }
     let names: Vec<String> =
         names.into_iter().map(|n| if n == old_file_name { new_file_name.clone() } else { n }).collect();
     if dir != book.root {
@@ -510,7 +513,11 @@ pub fn delete(book: &Book, path: &Path) -> Result<PathBuf, String> {
         target = trash.join(format!("{stamp} {i} {name}"));
         i += 1;
     }
+    let is_dir = path.is_dir();
     move_path(path, &target)?;
+    if !is_dir {
+        carry_notes(path, &target, false);
+    }
     if let Some(dir) = path.parent()
         && dir != book.root
     {
@@ -573,10 +580,17 @@ pub fn paste(book: &Book, path: &Path, dir: &Path, copy: bool) -> Result<PathBuf
             i += 1;
         }
     }
+    let is_dir = path.is_dir();
     if copy {
         copy_recursive(path, &target).map_err(|e| e.to_string())?;
+        if !is_dir {
+            carry_notes(path, &target, true);
+        }
     } else {
         move_path(path, &target)?;
+        if !is_dir {
+            carry_notes(path, &target, false);
+        }
         if let Some(old_dir) = path.parent()
             && old_dir != book.root
         {
@@ -625,6 +639,16 @@ pub fn move_to(book: &Book, path: &Path, dir: &Path, index: usize) -> Result<Pat
     names.insert(at, new_name);
     write_order(dir, &names).map_err(|e| e.to_string())?;
     Ok(target)
+}
+
+/// A scene's hidden notes file (plot lines, summary…) goes where the scene
+/// went. Best effort: the scene itself has already moved.
+fn carry_notes(from: &Path, to: &Path, copy: bool) {
+    let (old, new) = (crate::meta::sidecar(from), crate::meta::sidecar(to));
+    if old == new || !old.is_file() {
+        return;
+    }
+    let _ = if copy { fs::copy(&old, &new).map(|_| ()) } else { move_path(&old, &new).map_err(io::Error::other) };
 }
 
 fn move_path(from: &Path, to: &Path) -> Result<(), String> {

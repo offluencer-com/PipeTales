@@ -24,7 +24,7 @@
 //! - `history` earlier versions of every file (scene history)
 //! - `history_page` the History page (Space h)
 //! - `meta`    plot notes at the top of a scene (pov, status, summary)
-//! - `plot`    the plot board (Space p)
+//! - `plot`    the plot page (Space p)
 //! - `map`     the map page (world map and region cards)
 //! - `app`     ties everything together
 
@@ -49,6 +49,7 @@ mod meta;
 mod net;
 mod palette;
 mod plot;
+mod plots;
 mod project;
 #[cfg(debug_assertions)]
 mod script;

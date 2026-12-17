@@ -78,7 +78,7 @@ pub enum Action {
     Quit,
     EditGoal,
     OpenBook,
-    /// Space p: the plot board.
+    /// Space p: the plot page.
     PlotBoard,
     /// Space m: the map page.
     Map,

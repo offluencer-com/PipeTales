@@ -82,7 +82,7 @@ pub const COMMANDS: &[Info] = &[
     Info { cmd: Cmd::ToggleTree, id: "tree", name: "Show or hide the tree", group: "Moving around", words: "files chapters scenes sidebar explorer", default: &["Space e", "Ctrl+E"] },
     Info { cmd: Cmd::FocusTree, id: "focus_tree", name: "Go to the tree", group: "Moving around", words: "files sidebar", default: &["Ctrl+H"] },
     Info { cmd: Cmd::FocusText, id: "focus_text", name: "Go to the text", group: "Moving around", words: "editor writing", default: &["Ctrl+L"] },
-    Info { cmd: Cmd::Plot, id: "plot", name: "Plot board", group: "Moving around", words: "cards outline story", default: &["Space p", "Ctrl+Shift+B"] },
+    Info { cmd: Cmd::Plot, id: "plot", name: "Plot page", group: "Moving around", words: "plot lines threads grid cards outline story board", default: &["Space p", "Ctrl+Shift+B"] },
     Info { cmd: Cmd::Map, id: "map", name: "Map", group: "Moving around", words: "atlas world picture", default: &["Space m", "Ctrl+Shift+M"] },
     Info { cmd: Cmd::Compile, id: "pdf", name: "Build the PDF", group: "Book", words: "export compile print latex make", default: &["Space l", "Space l l", "Ctrl+P"] },
     Info { cmd: Cmd::ViewPdf, id: "view_pdf", name: "Open the PDF", group: "Book", words: "show view read export", default: &["Space l v", "Ctrl+Shift+P"] },

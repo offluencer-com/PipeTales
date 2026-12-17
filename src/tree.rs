@@ -104,6 +104,8 @@ pub struct Tree {
     drag: Option<Drag>,
     /// The two buttons of the delete question, from the last frame.
     confirm_rects: (Rect, Rect),
+    /// The colours of each scene's plot lines (small dots after its name).
+    pub colours: std::collections::HashMap<PathBuf, Vec<Color32>>,
 }
 
 /// Name of the small icon font (Lucide icons, ISC licence).
@@ -147,6 +149,7 @@ impl Tree {
             title_rect: Rect::NOTHING,
             drag: None,
             confirm_rects: (Rect::NOTHING, Rect::NOTHING),
+            colours: Default::default(),
         };
         for dir in [project::CHAPTERS, project::IDEAS, project::WORLDBUILD] {
             t.expanded.insert(book.root.join(dir));
@@ -745,7 +748,17 @@ impl Tree {
                 painter.text(pos2(tx + 1.0, cy), Align2::LEFT_CENTER, ch.to_string(), FontId::new(14.0, FontFamily::Name(ICONS.into())), ic);
                 tx += 22.0;
             }
-            let max_w = rect.right() - tx - 10.0;
+            let mut max_w = rect.right() - tx - 10.0;
+            // the colours of a scene's plot lines, at the right end of its row
+            if !item.entry.is_dir
+                && let Some(cs) = self.colours.get(&item.entry.path)
+            {
+                let shown = cs.len().min(4);
+                for (i, c) in cs.iter().take(shown).enumerate() {
+                    painter.circle_filled(pos2(rect.right() - 16.0 - i as f32 * 9.0, cy), 3.0, *c);
+                }
+                max_w -= shown as f32 * 9.0 + 8.0;
+            }
             let on_row = idx == self.selected && self.prompt.as_ref().is_some_and(|(k, _)| !matches!(k, PromptKind::Add { .. }));
             if on_row && let Some((kind, input)) = &self.prompt {
                 let field = Rect::from_min_max(pos2(tx - 5.0, y + 2.0), pos2(rect.right() - 8.0, y + ROW_H - 2.0));

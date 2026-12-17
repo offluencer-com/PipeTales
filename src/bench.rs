@@ -45,11 +45,76 @@ fn heavy_book() {
         drop(t);
         ((), String::new())
     });
-    time(&mut rows, "plot board", || {
-        let b = plot::Board::load(&book, None);
-        drop(b);
-        ((), String::new())
+    time(&mut rows, "old %% notes move next to the scenes", || {
+        let n = crate::meta::migrate_book(&scenes);
+        ((), format!("{n} scenes"))
     });
+    time(&mut rows, "the same, a second time (nothing left)", || {
+        let n = crate::meta::migrate_book(&scenes);
+        ((), format!("{n} scenes"))
+    });
+    // eight plot lines, each scene in some of them (about 30 %)
+    let names = ["Crown", "Exile", "Letters", "Mira", "Winter", "War", "Faith", "Debt"];
+    let lines: Vec<crate::plots::PlotLine> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| crate::plots::PlotLine { name: n.to_string(), colour: crate::plots::COLOURS[i], idea: String::new() })
+        .collect();
+    crate::plots::save(&book.root, &lines).unwrap();
+    time(&mut rows, "put scenes in plot lines (writes notes)", || {
+        let mut seed: u32 = 7;
+        for path in &scenes {
+            let mut m = crate::meta::load(path);
+            for (i, n) in names.iter().enumerate() {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                if (seed >> 8) % 100 < 30 {
+                    let role = [crate::meta::Role::None, crate::meta::Role::Setup, crate::meta::Role::Clue, crate::meta::Role::Payoff][(seed as usize >> 4) % 4];
+                    m.threads.push(crate::meta::Thread { plot: n.to_string(), role, note: format!("what happens to {n} here, line {i}") });
+                }
+            }
+            crate::meta::save(path, &m).unwrap();
+        }
+        ((), format!("{} scenes", scenes.len()))
+    });
+    time(&mut rows, "give scenes a time (writes notes)", || {
+        // most scenes in order, every eighth a flashback, a few with none
+        let mut n = 0;
+        for (i, path) in scenes.iter().enumerate() {
+            let mut m = crate::meta::load(path);
+            match i % 8 {
+                7 => m.at = Some(-(i as f64)),
+                5 => continue,
+                _ => m.at = Some(i as f64),
+            }
+            m.when = format!("Day {}", i + 1);
+            crate::meta::save(path, &m).unwrap();
+            n += 1;
+        }
+        ((), format!("{n} scenes"))
+    });
+    let mut board = time(&mut rows, "plot page: open", || {
+        let b = plot::Board::load(&book, None);
+        let n: usize = b.scenes.iter().map(|s| s.meta.threads.len()).sum();
+        (b, format!("{} cells filled", n))
+    });
+    time(&mut rows, "timeline: layout and branches", || {
+        let (placed, guessed, branches) = board.tl_counts();
+        ((), format!("{placed} placed, {guessed} guessed, {branches} branches"))
+    });
+    time(&mut rows, "plot page: colours for the tree", || {
+        let c = plot::scene_colours(&book);
+        ((), format!("{} scenes", c.len()))
+    });
+    time(&mut rows, "plot page: a cell changes (write + checks)", || {
+        let k = crate::vim::KeyPress::ch;
+        board.handle_key(&book, crate::vim::KeyPress::plain(crate::vim::Key::Right));
+        let ev = board.handle_key(&book, k('l'));
+        let ev2 = board.handle_key(&book, k('l'));
+        let ev3 = board.handle_key(&book, k('l'));
+        let ev4 = board.handle_key(&book, k('r'));
+        ((), format!("{} events", ev.len() + ev2.len() + ev3.len() + ev4.len()))
+    });
+    drop(board);
     time(&mut rows, "map page", || {
         let m = map::MapView::load(&book);
         drop(m);

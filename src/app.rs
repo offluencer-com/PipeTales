@@ -49,7 +49,7 @@ const BACKUP_ON_EXIT_WAIT: Duration = Duration::from_secs(20);
 /// What the big area right of the tree shows.
 enum Page {
     Text,
-    Plot(Board),
+    Plot(Box<Board>),
     Map(MapView),
     History(HistoryView),
     Settings(Box<SettingsPage>),
@@ -156,6 +156,12 @@ pub struct App {
     backup_error: Option<String>,
     /// Copies every saved file to the backup folder at once (see backup::Live).
     live_backup: Option<backup::Live>,
+    /// The tree's plot colours must be read again.
+    colours_dirty: bool,
+    /// The plot page was open (its memory is given back when it closes).
+    plot_was_open: bool,
+    /// The plot page's folded chapters, kept while the app runs.
+    plot_folds: std::collections::HashSet<String>,
     /// To wake the window when something finished in the background.
     egui_ctx: egui::Context,
     /// The backup icon next to the word counter.
@@ -286,6 +292,9 @@ impl App {
             backup_job: None,
             backup_error: None,
             live_backup: None,
+            colours_dirty: false,
+            plot_was_open: false,
+            plot_folds: Default::default(),
             egui_ctx: cc.egui_ctx.clone(),
             backup_rect: Rect::NOTHING,
             #[cfg(debug_assertions)]
@@ -296,6 +305,7 @@ impl App {
             shot_done: Default::default(),
         };
         app.set_typing();
+        app.book_opened();
         app.recount_all();
         app.daily = Daily::load(&app.book.root, &app.config.device, app.total_words());
         app.read_book_info();
@@ -401,7 +411,7 @@ impl App {
         project::scenes_mentioning(&self.book, path, open.as_ref().map(|(f, t)| (*f, t.as_str())))
     }
 
-    /// Reloads the open file from disk after the plot board changed it.
+    /// Reloads the open file from disk after the plot page changed it.
     fn reload_open_file(&mut self) {
         let Some(f) = self.file.clone() else { return };
         if let Ok(text) = fs::read_to_string(&f) {
@@ -419,7 +429,11 @@ impl App {
 
     fn open_page(&mut self, plot: bool) {
         self.save();
-        self.page = if plot { Page::Plot(Board::load(&self.book, self.file.as_deref())) } else { Page::Map(MapView::load(&self.book)) };
+        self.page = if plot { Page::Plot(Box::new(Board::load_with(&self.book, self.file.as_deref(), &self.scene_words))) } else { Page::Map(MapView::load(&self.book)) };
+        self.plot_was_open |= plot;
+        if let Page::Plot(b) = &mut self.page {
+            b.set_collapsed(self.plot_folds.clone());
+        }
         self.tree.focused = false;
     }
 
@@ -436,8 +450,12 @@ impl App {
                         self.reload_open_file();
                     }
                     self.back_up_saved(&p);
+                    self.colours_dirty = true;
                 }
-                BoardEvent::Reordered => self.tree.refresh(&self.book),
+                BoardEvent::Reordered => {
+                    self.tree.refresh(&self.book);
+                    self.colours_dirty = true;
+                }
                 BoardEvent::Message(m) => self.say(m),
             }
         }
@@ -531,6 +549,7 @@ impl App {
                 self.close_file();
                 self.page = Page::Text;
                 self.book = book;
+                self.plot_folds.clear();
                 self.history = History::new(&self.book.root, &self.config.device);
                 let _ = self.history.prune(history::now());
                 self.backup_error = None;
@@ -540,6 +559,7 @@ impl App {
                 self.tree.focused = true;
                 self.pictures.clear();
                 self.positions.clear();
+                self.book_opened();
                 self.recount_all();
                 self.daily = Daily::load(&self.book.root, &self.config.device, self.total_words());
                 self.config.save();
@@ -1524,7 +1544,21 @@ impl App {
         }
     }
 
+    /// A book was opened: older notes move out of the scenes (once), and
+    /// the tree learns the colours of the plot lines.
+    fn book_opened(&mut self) {
+        let moved = crate::meta::migrate_book(&self.book.scene_files());
+        if moved > 0 {
+            let what = if moved == 1 { "1 scene".to_string() } else { format!("{moved} scenes") };
+            self.say(format!("the plot notes of {what} now live next to the text, not in it (see the plot page)"));
+        }
+        self.tree.colours = crate::plot::scene_colours(&self.book);
+        self.colours_dirty = false;
+    }
+
     fn tree_events(&mut self, events: Vec<TreeEvent>, ctx: &egui::Context) {
+        // scenes may have been renamed or moved: their colours follow
+        self.colours_dirty |= !events.is_empty();
         for ev in events {
             match ev {
                 TreeEvent::OpenMap => self.open_page(false),
@@ -1656,6 +1690,27 @@ impl App {
     /// The mouse over the tree: drag to move, right-click for a menu.
     fn tree_pointer(&mut self, pos: Pos2, pressed: bool, down: bool, secondary: bool, ctx: &egui::Context) {
         let in_tree = self.tree.open && self.tree_rect.contains(pos) && self.popup.is_none();
+        // the plot page has menus of its own
+        if secondary
+            && !in_tree
+            && self.popup.is_none()
+            && let Page::Plot(b) = &mut self.page
+        {
+            self.tree.focused = false;
+            let events = b.right_click(pos);
+            return self.board_events(events, ctx);
+        }
+        // dragging a card along the plot page's timeline
+        if !secondary
+            && !in_tree
+            && self.popup.is_none()
+            && let Page::Plot(b) = &mut self.page
+        {
+            let events = b.pointer(pos, pressed, down);
+            if !events.is_empty() {
+                return self.board_events(events, ctx);
+            }
+        }
         if secondary && in_tree && !self.tree.title_rect.contains(pos) {
             self.save();
             self.tree.focused = true;
@@ -2175,6 +2230,7 @@ impl App {
         if let Page::Plot(b) = &mut self.page {
             self.placed.clear();
             self.links.clear();
+            b.hover(ui.ctx().input(|i| i.pointer.hover_pos()));
             b.draw(&painter, area);
         } else if let Page::Map(m) = &mut self.page {
             self.placed.clear();
@@ -2458,6 +2514,24 @@ impl App {
         self.poll_folder(&ctx);
         self.poll_transfer(&ctx);
         self.poll_update(&ctx);
+        // the plot page closed: the tree's colours (if plot lines changed),
+        // and the memory it used goes back to the system
+        if let Page::Plot(b) = &mut self.page
+            && b.folds_changed
+        {
+            b.folds_changed = false;
+            self.plot_folds = b.collapsed.clone();
+        }
+        if !matches!(self.page, Page::Plot(_)) {
+            if self.colours_dirty {
+                self.tree.colours = crate::plot::scene_colours(&self.book);
+                self.colours_dirty = false;
+            }
+            if self.plot_was_open {
+                self.plot_was_open = false;
+                crate::view::give_back_memory();
+            }
+        }
         // a theme only looked at (not saved) never stays after Settings
         if self.theme_preview && !matches!(&self.page, Page::Settings(p) if p.previewing()) {
             settings::apply_theme(&ctx, &self.config);

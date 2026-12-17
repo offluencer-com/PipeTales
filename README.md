@@ -119,6 +119,33 @@ The order of chapters and scenes is the order in the side tree (move items with
   away; the text itself never moves. Move the mouse or press `Esc` (in Vim's Normal
   mode) and everything comes back.
 - `F11` (or `Space z`) is full screen; pressed again, it goes back.
+- Opening the tree never moves the text: the text stays in the middle of the
+  window and the tree lies over the page at the left. As soon as you type in
+  the text, the tree steps back (whether you closed it or not) and the page is
+  all yours; move the mouse or press `Esc` and it is there again.
+- Beside the word counter sits a small **pipe**. It is grey while you write and
+  turns gold when you reach your daily goal, with a little smoke for a moment.
+
+### Notes of a scene
+
+`Ctrl+N` (or `Space n`) opens the **notes** of the scene: a small card that floats
+over the page, at the top right; pressed again, it closes them. Take the card by
+its title to put it anywhere. Like the tree, it steps back when you type in the
+text, unless it is pinned.
+
+- Above: free notes, anything about the scene (ideas, questions, what to check).
+- Below: a **to do** list. *Add a task*, type it, `Enter` (the next one is ready at
+  once; an empty `Enter` stops). Click the box to mark it done, click the text to
+  change it, the × to delete it.
+- The **pin** keeps the notes with their scene: they open by themselves with it
+  and stay on the page while you write.
+- Keys: `Tab` between the notes and the list; in the list `j`/`k` move, `x` or
+  `Space` marks done, `a` adds, `Enter` changes, `d` deletes (`u` brings it back),
+  `J`/`K` move a task; `Esc` goes back to the text.
+- They are kept in a hidden file beside the scene (`Jutro.txt` →
+  `.Jutro.notes.txt`, plain text with `[ ]` and `[x]` lines). It follows the scene
+  when you rename, move or delete it, and it is never printed or counted.
+- The plot page shows the tasks of each scene (`1/3`).
 
 ### Find and replace
 
@@ -277,8 +304,13 @@ Every shortcut can still be changed in Settings › Keys, in both ways of typing
 ### The tree with the mouse
 
 - **Right-click** a scene, a chapter or the empty space for a menu: New scene, New
-  chapter, Rename, Move up, Move down, History, Show in folder, Delete. Each shows
-  its key.
+  chapter, Rename, Move up, Move down, History, Show in folder, Change icon…, Delete.
+  Each shows its key.
+- **Change icon…** (on a folder) gives it an icon of its own: a castle, a sword, a
+  ship, a crown, a tree… (type to find one; the mouse wheel scrolls through them all). A folder you make (a name ending with
+  `/`) is offered one at once; *Skip* leaves it plain, *Usual icon* takes it back.
+  The choice is a hidden `.icon` file in the folder, so it moves with the folder
+  and goes with the book everywhere.
 - **Rename** happens right on the row; **New scene/chapter** gets its own row under
   the one you clicked; **Delete** asks on the row itself, with **Delete** and
   **Cancel** buttons (or `y` / `n`).
@@ -289,8 +321,8 @@ Every shortcut can still be changed in Settings › Keys, in both ways of typing
 
 ## The side tree
 
-At the top: the book's title, the author and the words in the whole book. Below it
-the manuscript (chapters, dedication, book), then a line and **worldcraft**:
+At the top: the book's title, the author and the words in the whole book, and two
+buttons, **Plot** and **Map**, for the book's two pages. Below it the manuscript (chapters, dedication, book), then a line and **worldcraft**:
 ideas and the world of the book. The main folders have small icons.
 
 ## Character, location, house and region pages
@@ -333,6 +365,9 @@ Heller's chart for *Catch-22*, Tolkien's tables of who is where on which day.
 - Double-click a plot line's name (or choose *Show only this plot line*) to see
   **only that plot line**, from start to end, as a list of its lines: read it
   like a short story.
+- **Filter** (the magnifier at the top, or `/`): type a few words and only the
+  scenes that have them stay, by name, point of view, status, summary, time or
+  what their plot lines say ("Mira payoff", "draft"). The × or `Esc` shows all.
 - **Chapters fold**: click a chapter (or `c`) to fold it into one row, which
   still shows how many of its scenes each plot line has; *fold all* (or `C`)
   folds every chapter. The chapter of the scene you are writing stays open.
@@ -360,6 +395,7 @@ Click a note to jump to the place.
 | `o` | open the scene |
 | `J` / `K` | move the scene down / up (the order of the book changes too) |
 | `c` / `C` | fold the chapter / all chapters (again: open) |
+| `/` | filter: only the scenes with these words (`Esc` shows all again) |
 | `Tab` | grid ↔ timeline |
 | `u`, `Ctrl+Z` | undo |
 | `Esc`, `q`, `Space p` | close |
@@ -487,6 +523,9 @@ step at a time.
   IBM Plex Mono. Only the chosen font is loaded, so they cost no speed or memory.
 - **Font size** (default 21), **line spacing** (default 1.55), **text width**
   (default 680), **alignment** (Left, Center, Justify).
+- **Interface size** (90%–200%): everything bigger or smaller, also with
+  `Ctrl+=` / `Ctrl+-`, and `Ctrl+0` for 100%. It is kept for each computer, since a
+  laptop and a big screen want different sizes.
 - **Your own themes:** open the theme list and choose **+ New theme…**. A theme is
   four colours: *background*, *tree* (the side panel), *text* and *accent* (titles,
   cursor). Pick each one on the colour wheel, with the *Hue*, *Saturation* and
@@ -536,7 +575,11 @@ hand: Actions → build → Run workflow.
 
 ## License
 
-MIT. The pipe in the icon is *smoking-pipe* from [Material Design Icons](https://pictogrammers.com/library/mdi/)
+MIT. The pipe in the icon (and beside the word counter, `assets/fonts/Pipe.ttf`) is
+*smoking-pipe* from [Material Design Icons](https://pictogrammers.com/library/mdi/)
 (Apache License 2.0); the name under it is set in MedievalSharp (SIL Open Font License).
+The small icons are from [Lucide](https://lucide.dev) (ISC licence,
+`assets/fonts/LUCIDE-LICENSE.txt`); `tools/icons.py` and `tools/pipe_font.py` make
+their fonts.
 The bundled fonts are under the SIL Open Font License
 (`assets/fonts/OFL.txt`, copyright notices in `assets/fonts/COPYRIGHTS.txt`).

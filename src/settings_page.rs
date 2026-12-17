@@ -54,7 +54,7 @@ enum Row {
 fn rows(section: Section) -> Vec<Row> {
     match section {
         Section::Page => {
-            let mut v: Vec<Row> = [Choice::Theme, Choice::Font, Choice::Size, Choice::Spacing, Choice::Width, Choice::Align].map(Row::Choice).into();
+            let mut v: Vec<Row> = [Choice::Theme, Choice::Font, Choice::Size, Choice::Spacing, Choice::Width, Choice::Align, Choice::UiScale].map(Row::Choice).into();
             v.push(Row::ResetPage);
             v
         }

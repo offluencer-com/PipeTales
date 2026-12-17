@@ -23,12 +23,14 @@ use crate::vim::Action;
 pub enum Cmd {
     Find,
     Replace,
+    Notes,
     NewScene,
     NewChapter,
     RenameItem,
     MoveUp,
     MoveDown,
     RevealItem,
+    FolderIcon,
     DeleteItem,
     FullScreen,
     Bold,
@@ -53,6 +55,9 @@ pub enum Cmd {
     KeysSettings,
     Palette,
     CheckUpdates,
+    UiBigger,
+    UiSmaller,
+    UiNormal,
     Quit,
 }
 
@@ -73,6 +78,7 @@ pub struct Info {
 pub const COMMANDS: &[Info] = &[
     Info { cmd: Cmd::Find, id: "find", name: "Find in the book", group: "Writing", words: "search look for where word name", default: &["Space /", "Ctrl+Shift+F"] },
     Info { cmd: Cmd::Replace, id: "replace", name: "Find and replace", group: "Writing", words: "replace change rename substitute swap every word", default: &["Space r", "Ctrl+Shift+R"] },
+    Info { cmd: Cmd::Notes, id: "notes", name: "Notes of this scene", group: "Writing", words: "notes to do todo tasks list checklist pin sticky remember", default: &["Space n", "Ctrl+N"] },
     Info { cmd: Cmd::Bold, id: "bold", name: "Bold", group: "Writing", words: "strong heavy emphasis format", default: &["Ctrl+B"] },
     Info { cmd: Cmd::Italic, id: "italic", name: "Italic", group: "Writing", words: "emphasis slanted cursive format kurziv", default: &["Ctrl+I"] },
     Info { cmd: Cmd::Save, id: "save", name: "Save", group: "Writing", words: "write", default: &["Space w", "Ctrl+S"] },
@@ -94,6 +100,7 @@ pub const COMMANDS: &[Info] = &[
     Info { cmd: Cmd::MoveUp, id: "move_up", name: "Move up", group: "Book", words: "order earlier reorder scene chapter", default: &[] },
     Info { cmd: Cmd::MoveDown, id: "move_down", name: "Move down", group: "Book", words: "order later reorder scene chapter", default: &[] },
     Info { cmd: Cmd::RevealItem, id: "show_in_folder", name: "Show in folder", group: "Book", words: "file manager explorer finder open location", default: &[] },
+    Info { cmd: Cmd::FolderIcon, id: "folder_icon", name: "Change icon…", group: "Book", words: "icon folder picture symbol look", default: &[] },
     Info { cmd: Cmd::DeleteItem, id: "delete", name: "Delete…", group: "Book", words: "remove trash scene chapter", default: &[] },
     Info { cmd: Cmd::ExportProject, id: "export_project", name: "Export project (.zip)…", group: "Book", words: "zip archive share send copy move", default: &[] },
     Info { cmd: Cmd::ImportProject, id: "import_project", name: "Import project (.zip)…", group: "Book", words: "zip archive unpack open receive", default: &[] },
@@ -103,6 +110,9 @@ pub const COMMANDS: &[Info] = &[
     Info { cmd: Cmd::KeysSettings, id: "keys_settings", name: "Keyboard shortcuts", group: "App", words: "keys keybindings hotkeys change", default: &[] },
     Info { cmd: Cmd::Palette, id: "palette", name: "Find a command", group: "App", words: "palette search commands", default: &["Space Space", "Ctrl+K"] },
     Info { cmd: Cmd::CheckUpdates, id: "update", name: "Check for updates", group: "App", words: "update new version upgrade", default: &[] },
+    Info { cmd: Cmd::UiBigger, id: "ui_bigger", name: "Bigger interface", group: "App", words: "zoom in scale ui size larger magnify", default: &["Ctrl+=", "Ctrl+Plus"] },
+    Info { cmd: Cmd::UiSmaller, id: "ui_smaller", name: "Smaller interface", group: "App", words: "zoom out scale ui size", default: &["Ctrl+-"] },
+    Info { cmd: Cmd::UiNormal, id: "ui_normal", name: "Interface back to 100%", group: "App", words: "zoom reset scale ui size normal", default: &["Ctrl+0"] },
     Info { cmd: Cmd::Quit, id: "quit", name: "Quit", group: "App", words: "exit close", default: &["Space q", "Ctrl+Q"] },
 ];
 
@@ -161,9 +171,10 @@ impl Cmd {
             Cmd::OpenBook => Action::OpenBook,
             Cmd::Settings => Action::Settings,
             Cmd::Quit => Action::Quit,
-            Cmd::Find | Cmd::Replace => return None,
-            Cmd::NewScene | Cmd::NewChapter | Cmd::RenameItem | Cmd::MoveUp | Cmd::MoveDown | Cmd::RevealItem | Cmd::DeleteItem => return None,
+            Cmd::Find | Cmd::Replace | Cmd::Notes => return None,
+            Cmd::NewScene | Cmd::NewChapter | Cmd::RenameItem | Cmd::MoveUp | Cmd::MoveDown | Cmd::RevealItem | Cmd::DeleteItem | Cmd::FolderIcon => return None,
             Cmd::FullScreen | Cmd::Bold | Cmd::Italic | Cmd::ShowFolder | Cmd::ExportProject | Cmd::ImportProject | Cmd::BackupSettings | Cmd::KeysSettings | Cmd::Palette | Cmd::CheckUpdates => return None,
+            Cmd::UiBigger | Cmd::UiSmaller | Cmd::UiNormal => return None,
         })
     }
 }
@@ -190,9 +201,6 @@ const RESERVED: &[egui::Key] = &[
     egui::Key::F, // page down
     egui::Key::W, // delete a word while typing a name
     egui::Key::OpenBracket, // Escape
-    egui::Key::Plus,
-    egui::Key::Minus,
-    egui::Key::Equals, // zoom
 ];
 
 impl Binding {
@@ -418,6 +426,8 @@ impl Keymap {
     }
 
     pub fn ctrl(&self, key: egui::Key, shift: bool) -> Option<Cmd> {
+        // "+" needs Shift on many keyboards: it is the same key either way
+        let shift = shift && key != egui::Key::Plus;
         let want = Binding::Ctrl { key, shift };
         self.keys.iter().find(|(_, list)| list.contains(&want)).map(|(c, _)| *c)
     }

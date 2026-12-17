@@ -7,6 +7,8 @@
 //!                                       <Drag 20 100 20 300> drags and lets go,
 //!                                       <DragHold …> drags and keeps holding
 //!                                       (in the text: every frame, till <Release>)
+//!                                       <Wheel 120 40 -60> turns the wheel there
+//!                                       (points; minus = down the page)
 //!                                       <Mark name> starts a measured step
 //! VWRITER_TEST_SHOT=/path/shot.png      save a screenshot afterwards and quit
 //!
@@ -26,6 +28,8 @@ pub enum Step {
     RightClick(f32, f32),
     /// from, to, and whether the button is let go at the end
     Drag([f32; 4], bool),
+    /// the mouse wheel at a point, by so many points
+    Wheel(f32, f32, f32),
     Wait,
     /// lets go of a held mouse button
     Release,
@@ -170,7 +174,7 @@ fn parse(s: &str) -> VecDeque<Step> {
                 "Tab" => Some(KeyPress::plain(Key::Tab)),
                 "Up" => Some(KeyPress::plain(Key::Up)),
                 "Down" => Some(KeyPress::plain(Key::Down)),
-                n if n.starts_with("Click ") || n.starts_with("RClick ") || n.starts_with("Drag") => {
+                n if n.starts_with("Click ") || n.starts_with("RClick ") || n.starts_with("Drag") || n.starts_with("Wheel ") => {
                     let (word, rest) = n.split_once(' ').unwrap_or((n, ""));
                     let v: Vec<f32> = rest.split_whitespace().filter_map(|v| v.parse().ok()).collect();
                     match (word, &v[..]) {
@@ -178,6 +182,7 @@ fn parse(s: &str) -> VecDeque<Step> {
                         ("RClick", &[x, y]) => out.push_back(Step::RightClick(x, y)),
                         ("Drag", &[a, b, c, d]) => out.push_back(Step::Drag([a, b, c, d], true)),
                         ("DragHold", &[a, b, c, d]) => out.push_back(Step::Drag([a, b, c, d], false)),
+                        ("Wheel", &[x, y, dy]) => out.push_back(Step::Wheel(x, y, dy)),
                         _ => {}
                     }
                     i += len + 1;

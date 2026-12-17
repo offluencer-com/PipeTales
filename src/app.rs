@@ -97,6 +97,19 @@ pub struct App {
     header: Option<project::SceneHeader>,
     /// Steady typing fades the tree and the counter away.
     focus: crate::focus::Focus,
+    /// Was the daily goal reached at the last frame (None before the first),
+    /// and when it was reached here (the pipe smokes for a moment).
+    goal_done: Option<bool>,
+    goal_lit: Option<Instant>,
+    /// Where the notes card was dragged (None: the top right), and the
+    /// grab point while it is being dragged.
+    notes_pos: Option<Pos2>,
+    notes_drag: Option<egui::Vec2>,
+    /// Choosing a folder's icon (a small window over the page).
+    icon_pick: Option<crate::icon_picker::IconPicker>,
+    /// The notes of the open scene (a panel at the right).
+    notes: crate::notes::Panel,
+    notes_rect: Rect,
     /// The system clipboard (for Vim's `p`), and the last text this app
     /// copied: when the clipboard holds something else, another program
     /// copied it.
@@ -219,6 +232,10 @@ impl App {
         let mut config = Config::load();
         settings::apply_fonts(&cc.egui_ctx, &config);
         settings::apply_theme(&cc.egui_ctx, &config);
+        // the interface size is ours (saved per computer, Ctrl+= / Ctrl+-),
+        // not egui's own zoom keys (which would also act in a test window)
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        cc.egui_ctx.set_zoom_factor(config.ui_scale as f32 / 100.0);
 
         let wanted = book_arg.or_else(|| config.book.clone()).unwrap_or_else(stats::default_book_dir);
         let book = Book::open(&wanted)
@@ -266,6 +283,13 @@ impl App {
             find_undo: None,
             counter_rect: Rect::NOTHING,
             tree_rect: Rect::NOTHING,
+            notes: Default::default(),
+            notes_rect: Rect::NOTHING,
+            icon_pick: None,
+            notes_pos: None,
+            notes_drag: None,
+            goal_done: None,
+            goal_lit: None,
             keys: Keymap::load(),
             leader: None,
             folder_rx: None,
@@ -374,6 +398,9 @@ impl App {
         } else {
             Vec::new()
         };
+        if let Err(e) = self.notes.show_scene(Some(path)) {
+            self.say(format!("ERROR while saving the notes: {e}"));
+        }
         let name = project::display_name(path, false);
         ctx.send_viewport_cmd(ViewportCommand::Title(format!("{name} — {}", crate::NAME)));
     }
@@ -490,6 +517,9 @@ impl App {
 
     /// Writes the open file if it changed.
     fn save(&mut self) {
+        if let Err(e) = self.notes.flush() {
+            self.say(format!("ERROR while saving the notes: {e}"));
+        }
         let Some(f) = &self.file else { return };
         if self.buf.version == self.saved_version {
             return;
@@ -776,6 +806,10 @@ impl App {
             let result = popup.handle_key(k);
             return self.popup_result(result, ctx);
         }
+        if let Some(p) = self.icon_pick.as_mut() {
+            let result = p.handle_key(k);
+            return self.pick_result(result);
+        }
         if let Some(input) = self.goal_input.as_mut() {
             match input.handle(k) {
                 InputResult::Pending => {}
@@ -810,6 +844,10 @@ impl App {
             self.leader = Some(String::new());
             self.leader_since = Some(Instant::now());
             return;
+        }
+        if self.notes_shown() && self.notes.focused && !(self.tree.open && self.tree.focused) {
+            let events = self.notes.handle_key(k);
+            return self.notes_events(events);
         }
         if self.tree.open && self.tree.focused {
             if !self.tree.prompting() && k == KeyPress::ch('S') {
@@ -914,6 +952,10 @@ impl App {
                 let events = self.tree.command(&self.book, tc);
                 self.tree_events(events, ctx);
             }
+            Cmd::FolderIcon => match self.tree.selected_path().filter(|p| p.is_dir()) {
+                Some(p) => self.icon_pick = Some(crate::icon_picker::IconPicker::new(&p, false)),
+                None => self.say("choose a folder in the tree first (right-click it)".into()),
+            },
             Cmd::RevealItem => {
                 let path = if self.tree.focused { self.tree.selected_path() } else { self.file.clone() };
                 if let Some(p) = path {
@@ -938,6 +980,33 @@ impl App {
                 self.tree.focused = false;
                 self.page = Page::Find(Box::new(page));
             }
+            Cmd::Notes => {
+                if self.file.is_none() {
+                    return self.say("open a scene first: the notes belong to it".into());
+                }
+                if !matches!(self.page, Page::Text) {
+                    self.page = Page::Text;
+                    self.notes.open = false;
+                }
+                self.notes.toggle();
+                if self.notes.focused {
+                    self.tree.focused = false;
+                    self.focus.wake();
+
+                } else {
+                    self.save();
+                }
+            }
+            Cmd::UiBigger | Cmd::UiSmaller | Cmd::UiNormal => {
+                let step = match cmd {
+                    Cmd::UiBigger => 1,
+                    Cmd::UiSmaller => -1,
+                    _ => 0,
+                };
+                self.config.ui_scale = settings::scale_step(self.config.ui_scale, step);
+                self.config.save();
+                self.say(format!("interface: {}%", self.config.ui_scale));
+            }
             Cmd::FullScreen => {
                 let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
@@ -960,6 +1029,28 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn pick_result(&mut self, result: crate::icon_picker::PickResult) {
+        use crate::icon_picker::PickResult;
+        let Some(folder) = self.icon_pick.as_ref().map(|p| p.folder.clone()) else { return };
+        match result {
+            PickResult::Pending => {}
+            PickResult::Cancel => self.icon_pick = None,
+            PickResult::Chosen(name) => {
+                self.icon_pick = None;
+                match crate::icon_picker::write(&folder, name) {
+                    Ok(()) => {
+                        self.tree.refresh(&self.book);
+                        self.say(match name {
+                            Some(n) => format!("icon: {}", n.replace('-', " ")),
+                            None => "the usual icon again".into(),
+                        });
+                    }
+                    Err(e) => self.say(format!("cannot save the icon: {e}")),
+                }
+            }
         }
     }
 
@@ -1099,11 +1190,14 @@ impl App {
     /// True when Space now starts a shortcut: nothing is being typed and
     /// nothing is half done (in the text: Vim Normal mode).
     fn space_starts_shortcut(&self) -> bool {
-        if self.goal_input.is_some() || self.book_input.is_some() {
+        if self.goal_input.is_some() || self.book_input.is_some() || self.icon_pick.is_some() {
             return false;
         }
         if self.tree.open && self.tree.focused {
             return self.tree.is_idle();
+        }
+        if self.notes_shown() && self.notes.focused {
+            return self.notes.is_idle();
         }
         match &self.page {
             Page::Plot(b) => b.is_idle(),
@@ -1476,6 +1570,7 @@ impl App {
     fn run_action(&mut self, action: Action, ctx: &egui::Context) {
         match action {
             Action::ToggleTree => {
+                self.focus.wake();
                 if self.tree.open && !self.tree.focused {
                     // visible but the text has the keys: go to the tree
                     self.save();
@@ -1494,6 +1589,7 @@ impl App {
                         Some(f) => self.tree.reveal(&self.book, &f),
                         None => self.tree.refresh(&self.book),
                     }
+                    self.focus.wake();
                 }
             }
             Action::Compile => self.start_compile(ctx),
@@ -1525,6 +1621,7 @@ impl App {
             Action::History => self.open_history(),
             Action::Settings => self.toggle_settings(Section::Page),
             Action::FocusTree => {
+                self.focus.wake();
                 self.save();
                 self.tree.open = true;
                 self.tree.focused = true;
@@ -1562,6 +1659,7 @@ impl App {
         for ev in events {
             match ev {
                 TreeEvent::OpenMap => self.open_page(false),
+                TreeEvent::FolderMade(p) => self.icon_pick = Some(crate::icon_picker::IconPicker::new(&p, true)),
                 TreeEvent::Open(p) => {
                     self.page = Page::Text;
                     self.open_file(&p, ctx);
@@ -1738,10 +1836,14 @@ impl App {
                     Some(Cmd::MoveDown),
                     None,
                     Some(Cmd::RevealItem),
+                    Some(Cmd::FolderIcon),
                     None,
                     Some(Cmd::DeleteItem),
                 ],
-                // ideas, worldbuild and the rest
+                // ideas, worldbuild and the rest (a folder can get an icon)
+                Some(_) if self.tree.selected_path().is_some_and(|p| p.is_dir()) => {
+                    vec![Some(Cmd::NewScene), None, Some(Cmd::RenameItem), Some(Cmd::RevealItem), Some(Cmd::FolderIcon), None, Some(Cmd::DeleteItem)]
+                }
                 Some(_) => vec![Some(Cmd::NewScene), None, Some(Cmd::RenameItem), Some(Cmd::RevealItem), None, Some(Cmd::DeleteItem)],
                 // empty space under the rows
                 None => vec![Some(Cmd::NewChapter)],
@@ -1764,12 +1866,16 @@ impl App {
         let text = cleaned.as_str();
         if let Some(p) = self.popup.as_mut() {
             p.paste(text);
+        } else if let Some(p) = self.icon_pick.as_mut() {
+            p.paste(text);
         } else if let Some(i) = self.goal_input.as_mut() {
             i.paste(text);
         } else if let Some(i) = self.book_input.as_mut() {
             i.paste(text);
         } else if self.tree.open && self.tree.focused {
             self.tree.paste_text(text);
+        } else if self.notes_shown() && self.notes.focused {
+            self.notes.paste(text);
         } else if let Page::Plot(b) = &mut self.page {
             b.paste(text);
         } else if let Page::Map(m) = &mut self.page {
@@ -1793,6 +1899,7 @@ impl App {
                 && app.popup.is_none()
                 && app.file.is_some()
                 && editor_area.contains(p) && !app.counter_rect.contains(p) && !(app.tree.open && app.tree_rect.contains(p))
+                && !(app.notes_shown() && app.notes_rect.contains(p))
         };
         let now = std::time::Instant::now();
         if let Some(pos) = pos {
@@ -1849,14 +1956,55 @@ impl App {
         }
     }
 
+    /// The notes panel is on the text page, with a file open.
+    fn notes_shown(&self) -> bool {
+        self.notes.open && matches!(self.page, Page::Text) && self.file.is_some()
+    }
+
+    /// The notes card: at the top right, or where it was dragged to.
+    fn notes_card(&self, full: Rect) -> Rect {
+        if !self.notes_shown() {
+            return Rect::NOTHING;
+        }
+        let w = 330.0f32.min(full.width() - 32.0);
+        let h = self.notes.height(w).min(full.height() - 32.0);
+        let at = self.notes_pos.unwrap_or(pos2(full.right() - 18.0 - w, full.top() + 18.0));
+        let x = at.x.clamp(full.left() + 4.0, (full.right() - w - 4.0).max(full.left() + 4.0));
+        let y = at.y.clamp(full.top() + 4.0, (full.bottom() - h - 4.0).max(full.top() + 4.0));
+        Rect::from_min_size(pos2(x, y), vec2(w, h))
+    }
+
+    fn notes_events(&mut self, events: Vec<crate::notes::NotesEvent>) {
+        for e in events {
+            match e {
+                crate::notes::NotesEvent::ToText => {}
+                crate::notes::NotesEvent::Closed => self.save(),
+                crate::notes::NotesEvent::Say(s) => self.say(s),
+            }
+        }
+    }
+
     fn tree_width(&self, window: f32) -> f32 {
         if self.tree.open { (window * 0.28).clamp(220.0, 320.0) } else { 0.0 }
+    }
+
+    /// Where a page is drawn: the text stays in the middle of the window, the
+    /// tree opens over its left side (other pages sit beside the tree).
+    fn page_area(&self, full: Rect, tree_w: f32) -> Rect {
+        if matches!(self.page, Page::Text) {
+            // the text stays in the middle; the tree and the notes lie over it
+            full
+        } else {
+            Rect::from_min_max(pos2(full.left() + tree_w, full.top()), full.max)
+        }
     }
 
     fn editor_has_keys(&self) -> bool {
         self.goal_input.is_none()
             && self.book_input.is_none()
+            && self.icon_pick.is_none()
             && !(self.tree.open && self.tree.focused)
+            && !(self.notes_shown() && self.notes.focused)
             && matches!(self.page, Page::Text)
     }
 
@@ -1909,20 +2057,9 @@ impl App {
                         MouseWheelUnit::Line => delta * 40.0,
                         MouseWheelUnit::Page => delta * layout.view_height,
                     };
-                    if let Some(p) = self.popup.as_mut() {
-                        p.scroll_by(if px.y > 0.0 { -1 } else { 1 });
-                    } else if pointer_in_editor && let Page::Plot(b) = &mut self.page {
-                        // Shift + wheel scrolls sideways
-                        b.scroll_by(if modifiers.shift { vec2(px.y, px.x) } else { px });
-                    } else if pointer_in_editor && let Page::Map(m) = &mut self.page {
-                        m.scroll_by(px.y);
-                    } else if pointer_in_editor && let Page::History(h) = &mut self.page {
-                        let pos = ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
-                        h.wheel(pos, -px.y, editor_area);
-                    } else if pointer_in_editor && let Page::Settings(p) = &mut self.page {
-                        p.scroll_by(-px.y);
-                    } else if pointer_in_editor && let Page::Find(p) = &mut self.page {
-                        p.scroll_by(if px.y > 0.0 { -2 } else { 2 });
+                    let at = ctx.input(|i| i.pointer.latest_pos());
+                    if self.wheel(at, px, modifiers.shift, editor_area) {
+                        // an overlay or a page took it
                     } else if pointer_in_editor && self.file.is_some() {
                         let lh = layout.line_height();
                         let dy = match unit {
@@ -1952,6 +2089,12 @@ impl App {
         if clicked && let Some(pos) = pos {
             self.click(pos, double, ctx);
         }
+        // the notes card moves by its title (and then nothing under it does)
+        if let Some(pos) = pos
+            && self.notes_pointer(pos, pressed, down, ctx)
+        {
+            return;
+        }
         // the tree: dragging a scene or chapter, and the right-click menu
         let secondary = ctx.input(|i| i.pointer.secondary_clicked());
         if let Some(pos) = pos {
@@ -1975,6 +2118,49 @@ impl App {
         }
     }
 
+    /// Moving the notes card by its title; true while it is being moved.
+    fn notes_pointer(&mut self, pos: Pos2, pressed: bool, down: bool, ctx: &egui::Context) -> bool {
+        if pressed && self.notes_shown() && self.popup.is_none() && self.notes.grab(pos) {
+            self.notes_drag = Some(pos - self.notes_rect.min);
+        }
+        let Some(grab) = self.notes_drag else { return false };
+        if down {
+            self.notes_pos = Some(pos - grab);
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            ctx.request_repaint();
+        } else {
+            self.notes_drag = None;
+        }
+        true
+    }
+
+    /// The mouse wheel (`px` in points) over a menu, the icon window, the
+    /// notes or a page; false when it is for the text.
+    fn wheel(&mut self, at: Option<Pos2>, px: egui::Vec2, shift: bool, editor_area: Rect) -> bool {
+        let in_editor = at.is_some_and(|p| editor_area.contains(p));
+        if let Some(p) = self.popup.as_mut() {
+            p.scroll_by(if px.y > 0.0 { -1 } else { 1 });
+        } else if let Some(p) = self.icon_pick.as_mut() {
+            p.scroll_by(if px.y > 0.0 { -1 } else { 1 });
+        } else if let Some(at) = at.filter(|p| self.notes_shown() && self.notes_rect.contains(*p)) {
+            self.notes.scroll_by(at, -px.y);
+        } else if in_editor && let Page::Plot(b) = &mut self.page {
+            // Shift + wheel scrolls sideways
+            b.scroll_by(if shift { vec2(px.y, px.x) } else { px });
+        } else if in_editor && let Page::Map(m) = &mut self.page {
+            m.scroll_by(px.y);
+        } else if in_editor && let Page::History(h) = &mut self.page {
+            h.wheel(at.unwrap_or_default(), -px.y, editor_area);
+        } else if in_editor && let Page::Settings(p) = &mut self.page {
+            p.scroll_by(-px.y);
+        } else if in_editor && let Page::Find(p) = &mut self.page {
+            p.scroll_by(if px.y > 0.0 { -2 } else { 2 });
+        } else {
+            return false;
+        }
+        true
+    }
+
     fn drop_on_map(&mut self, source: &Path) {
         if !project::is_image_file(source) {
             return self.say("that is not a picture (png, jpg, webp)".into());
@@ -1995,6 +2181,10 @@ impl App {
             let result = popup.click(pos);
             return self.popup_result(result, ctx);
         }
+        if let Some(p) = self.icon_pick.as_mut() {
+            let result = p.click(pos);
+            return self.pick_result(result);
+        }
         if self.tree.open && self.tree.title_rect.contains(pos) {
             let r = self.tree.title_rect;
             self.save();
@@ -2013,13 +2203,28 @@ impl App {
         if self.tree.open && self.settings_rect.contains(pos) {
             return self.toggle_settings(Section::Page);
         }
+        if self.tree.open && self.tree.page_rects[0].contains(pos) {
+            return if matches!(self.page, Page::Plot(_)) { self.page = Page::Text } else { self.open_page(true) };
+        }
+        if self.tree.open && self.tree.page_rects[1].contains(pos) {
+            return if matches!(self.page, Page::Map(_)) { self.page = Page::Text } else { self.open_page(false) };
+        }
         if self.tree.open && self.tree_rect.contains(pos) {
             self.tree.focused = true;
+            self.notes.focused = false;
             self.save();
             let events = self.tree.click(&self.book, pos);
             return self.tree_events(events, ctx);
         }
         self.tree.focused = false;
+        if self.notes_shown() && self.notes_rect.contains(pos) {
+            let events = self.notes.click(pos);
+            return self.notes_events(events);
+        }
+        if self.notes.focused {
+            self.notes.focused = false;
+            self.save();
+        }
         match &mut self.page {
             Page::Plot(b) => {
                 let events = b.click(pos, double);
@@ -2147,6 +2352,11 @@ impl App {
                 }
                 crate::script::Step::Drag([x1, y1, x2, y2], let_go) => {
                     let (a, b) = (pos2(x1, y1), pos2(x2, y2));
+                    if self.notes_pointer(a, true, true, ctx) {
+                        self.notes_pointer(b, false, true, ctx);
+                        self.notes_pointer(b, false, false, ctx);
+                        continue;
+                    }
                     self.tree_pointer(a, true, true, false, ctx);
                     self.text_pointer(Some(a), true, true, false, area, layout, ctx);
                     self.tree_pointer(a.lerp(b, 0.5), false, true, false, ctx);
@@ -2166,6 +2376,10 @@ impl App {
                         self.tree_pointer(b, false, false, false, ctx);
                         self.text_pointer(Some(b), false, false, false, area, layout, ctx);
                     }
+                    continue;
+                }
+                crate::script::Step::Wheel(x, y, dy) => {
+                    self.wheel(Some(pos2(x, y)), vec2(0.0, dy), false, area);
                     continue;
                 }
                 crate::script::Step::Wait => continue,
@@ -2288,16 +2502,44 @@ impl App {
             painter.text(area.center(), Align2::CENTER_CENTER, hint, FontId::proportional(16.0), theme::t().faint);
         }
 
-        if self.tree.open {
+        // the panels lie over the text; when you type they step back (the
+        // text shows through), the mouse or Esc brings them again
+        let now = Instant::now();
+        let back = if matches!(self.page, Page::Text) { self.focus.panels(now).max(self.focus.amount(now)) } else { 0.0 };
+        if self.tree.open && back >= 0.99 && matches!(self.page, Page::Text) {
+            self.update_rect = Rect::NOTHING;
+            self.settings_rect = Rect::NOTHING;
+        } else if self.tree.open {
+            let mut painter = painter.clone();
+            painter.set_opacity(1.0 - back);
             let list = Rect::from_min_max(self.tree_rect.min, pos2(self.tree_rect.right(), self.tree_rect.bottom() - FOOTER_H));
             let open = self.file.clone();
             let words = group_thousands(self.total_words());
             let subtitle = if self.author.is_empty() { format!("{words} words") } else { format!("{} · {words} words", self.author) };
+            self.tree.open_page = match self.page {
+                Page::Plot(_) => 1,
+                Page::Map(_) => 2,
+                _ => 0,
+            };
             self.tree.draw(&painter, list, &self.book, &self.title, &subtitle, open.as_deref());
             self.draw_footer(&painter);
+            drop(painter);
         } else {
             self.update_rect = Rect::NOTHING;
             self.settings_rect = Rect::NOTHING;
+        }
+
+        // the notes card floats over everything on the page, the tree too
+        if self.notes_shown() {
+            let name = self.file.as_deref().map(|f| project::display_name(f, false)).unwrap_or_default();
+            let mut p = painter.clone();
+            // pinned notes stay while you write
+            if !self.notes.pinned() {
+                p.set_opacity(1.0 - back);
+            }
+            if p.opacity() > 0.01 {
+                self.notes.draw(&p, self.notes_rect, &name);
+            }
         }
 
         // Bottom right: words written today (green when the goal is reached)
@@ -2307,17 +2549,25 @@ impl App {
         } else {
             let words = self.words_today();
             let done = self.config.goal > 0 && words as u64 >= self.config.goal as u64;
+            // the moment the goal is reached (not a goal already reached at the start)
+            if done && self.goal_done == Some(false) {
+                self.goal_lit = Some(Instant::now());
+            }
+            self.goal_done = Some(done);
             let color = if done { theme::t().green } else { theme::t().faint };
             let galley = painter.layout_no_wrap(format!("words: {words}"), FontId::proportional(14.0), color);
             let r = Align2::RIGHT_BOTTOM.anchor_size(corner, galley.size());
-            painter.rect_filled(r.expand2(vec2(10.0, 4.0)), 4.0, theme::t().bg);
+            painter.rect_filled(Rect::from_min_max(pos2(r.left() - 58.0, r.top()), r.max).expand2(vec2(10.0, 4.0)), 4.0, theme::t().bg);
             painter.galley(r.min, galley, color);
             self.counter_rect = r.expand(6.0);
-            self.draw_backup_icon(&painter, pos2(r.left() - 22.0, r.center().y));
+            self.draw_pipe(&painter, pos2(r.left() - 15.0, r.center().y), done);
+            self.counter_rect = self.counter_rect.union(Rect::from_center_size(pos2(r.left() - 15.0, r.center().y), vec2(20.0, 20.0)));
+            self.draw_backup_icon(&painter, pos2(r.left() - 42.0, r.center().y));
         }
 
-        // Bottom left: command line, book prompt or a short message
-        let left = pos2(area.left() + 18.0, area.bottom() - 23.0);
+        // Bottom left (right of the tree): command line, book prompt or a short message
+        let left_edge = if self.tree.open { area.left().max(self.tree_rect.right()) } else { area.left() };
+        let left = pos2(left_edge + 18.0, area.bottom() - 23.0);
         if let Some(cmd) = self.vim.cmdline_display().filter(|_| self.editor_has_keys()) {
             let mut input = LineInput::new("", &cmd);
             input.label.clear();
@@ -2332,7 +2582,7 @@ impl App {
             let galley = painter.layout_no_wrap(msg.clone(), FontId::proportional(14.0), theme::t().faint);
             let r = Align2::LEFT_CENTER.anchor_size(left, galley.size());
             // the message covers a page's own hint on that line
-            let strip = Rect::from_min_max(pos2(area.left(), r.top() - 6.0), pos2(self.backup_rect.left().min(self.counter_rect.left()) - 6.0, r.bottom() + 6.0));
+            let strip = Rect::from_min_max(pos2(left_edge, r.top() - 6.0), pos2(self.backup_rect.left().min(self.counter_rect.left()) - 6.0, r.bottom() + 6.0));
             painter.rect_filled(strip, 0.0, theme::t().bg);
             painter.rect_filled(r.expand2(vec2(10.0, 4.0)), 4.0, theme::t().bg);
             painter.galley(r.min, galley, theme::t().faint);
@@ -2342,9 +2592,6 @@ impl App {
         let hide = self.focus.amount(Instant::now());
         if hide > 0.0 && matches!(self.page, Page::Text) {
             let veil = theme::t().bg.gamma_multiply(hide);
-            if self.tree.open {
-                painter.rect_filled(self.tree_rect, 0.0, veil);
-            }
             painter.rect_filled(self.counter_rect.union(self.backup_rect).expand(8.0), 0.0, veil);
         }
 
@@ -2352,6 +2599,10 @@ impl App {
         if let Some(popup) = self.popup.as_mut() {
             let hover = painter.ctx().input(|i| i.pointer.hover_pos());
             popup.draw(&painter, full, &self.keys, hover);
+        }
+        if let Some(p) = self.icon_pick.as_mut() {
+            let hover = painter.ctx().input(|i| i.pointer.hover_pos());
+            p.draw(&painter, full, hover);
         }
     }
 
@@ -2412,15 +2663,60 @@ impl App {
             (b2, "settings".to_string(), matches!(self.page, Page::Settings(_))),
         ];
         let hover = painter.ctx().input(|i| i.pointer.hover_pos());
-        for (rect, label, active) in buttons {
+        // the update button says its state with a sign too: ⟳ check, ✓ up to date, ↓ new version
+        let sign = match self.updater.state {
+            update::State::UpToDate => Some(crate::icons::CIRCLE_CHECK),
+            update::State::Available { .. } => Some(crate::icons::ARROW_DOWN_TO_LINE),
+            update::State::Idle | update::State::Checking | update::State::Installing | update::State::Installed(_) => Some(crate::icons::REFRESH_CW),
+        };
+        for (i, (rect, label, active)) in buttons.into_iter().enumerate() {
             let hot = hover.is_some_and(|p| rect.contains(p));
             let fill = if active || hot { t.row } else { t.panel };
             painter.rect(rect, 5.0, fill, egui::Stroke::new(1.0, t.row), egui::StrokeKind::Inside);
-            let color = if active { t.accent } else { t.faint };
-            painter.with_clip_rect(rect).text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.5), color);
+            let color = if active { t.accent } else if hot { t.text } else { t.faint };
+            let clip = painter.with_clip_rect(rect);
+            let g = painter.layout_no_wrap(label, FontId::proportional(13.5), color);
+            let sign = if i == 0 { sign } else { None };
+            let w = g.size().x + if sign.is_some() { 19.0 } else { 0.0 };
+            let x = rect.center().x - w / 2.0;
+            if let Some(ch) = sign {
+                let ic = if matches!(self.updater.state, update::State::UpToDate) && !hot { t.green.gamma_multiply(0.8) } else { color };
+                clip.text(pos2(x + 6.0, rect.center().y), Align2::CENTER_CENTER, ch.to_string(), FontId::new(13.0, egui::FontFamily::Name(crate::tree::ICONS.into())), ic);
+            }
+            clip.galley(pos2(rect.right().min(x + w) - g.size().x, rect.center().y - g.size().y / 2.0), g, color);
         }
         self.update_rect = b1;
         self.settings_rect = b2;
+    }
+
+    /// The pipe beside the word counter: grey while you write; gold when the
+    /// daily goal is reached, and then a little smoke rises from it for a
+    /// few seconds (only then does it ask for frames: idle stays idle).
+    fn draw_pipe(&self, painter: &egui::Painter, c: Pos2, lit: bool) {
+        let t = theme::t();
+        let font = FontId::new(17.0, egui::FontFamily::Name(crate::tree::ICONS.into()));
+        painter.text(c, Align2::CENTER_CENTER, crate::icons::PIPE.to_string(), font, if lit { t.accent } else { t.faint });
+        if !lit {
+            return;
+        }
+        const RISE: f32 = 7.0;
+        let age = self.goal_lit.map_or(RISE, |at| at.elapsed().as_secs_f32());
+        let bowl = c + vec2(4.5, -7.5);
+        for k in 0..2 {
+            // rising: each wisp climbs and fades, again and again; after: two still wisps
+            let (p, alpha) = if age < RISE {
+                let p = (age * 0.55 + k as f32 * 0.5).fract();
+                (p, (1.0 - p) * (1.0 - age / RISE).max(0.35))
+            } else {
+                (0.25 + k as f32 * 0.35, 0.35)
+            };
+            let base = bowl + vec2(k as f32 * 2.5 - 1.0, -p * 9.0);
+            let pts = [base, base + vec2(1.6, -2.5), base + vec2(-0.6, -5.0), base + vec2(1.0, -7.0)];
+            painter.add(egui::Shape::line(pts.to_vec(), egui::Stroke::new(1.1, t.accent.gamma_multiply(alpha))));
+        }
+        if age < RISE {
+            painter.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        }
     }
 
     /// The backup state, a small sign left of the word counter:
@@ -2538,10 +2834,17 @@ impl App {
             self.theme_preview = false;
         }
 
+        // the interface size (from Settings or Ctrl+= / Ctrl+-)
+        let zoom = self.config.ui_scale as f32 / 100.0;
+        if (ctx.zoom_factor() - zoom).abs() > 0.001 {
+            ctx.set_zoom_factor(zoom);
+        }
+
         let full = ui.max_rect();
         let tree_w = self.tree_width(full.width());
         self.tree_rect = Rect::from_min_size(full.min, vec2(tree_w, full.height()));
-        let area = Rect::from_min_max(pos2(full.left() + tree_w, full.top()), full.max);
+        self.notes_rect = self.notes_card(full);
+        let area = self.page_area(full, tree_w);
         let mut layout = TextLayout {
             ctx: ctx.clone(),
             width: self.config.width.min(area.width() - 80.0).max(120.0),
@@ -2559,7 +2862,8 @@ impl App {
         // the tree may have opened or closed: recompute the text area
         let tree_w = self.tree_width(full.width());
         self.tree_rect = Rect::from_min_size(full.min, vec2(tree_w, full.height()));
-        let area = Rect::from_min_max(pos2(full.left() + tree_w, full.top()), full.max);
+        self.notes_rect = self.notes_card(full);
+        let area = self.page_area(full, tree_w);
         layout.width = self.config.width.min(area.width() - 80.0).max(120.0);
         layout.indent = self.kind == FileKind::Scene;
         layout.fields = self.kind.is_sheet();

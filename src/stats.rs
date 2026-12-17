@@ -118,6 +118,10 @@ impl Daily {
 // Settings
 // ----------------------------------------------------------------------
 
+/// The interface size can go from 90% to 200%.
+pub const UI_SCALE_MIN: u32 = 90;
+pub const UI_SCALE_MAX: u32 = 200;
+
 /// App settings, kept in a small text file:
 /// Linux `~/.config/vwriter/config.txt`, Windows `%APPDATA%\vwriter\config.txt`.
 #[derive(Clone, Debug, PartialEq)]
@@ -152,6 +156,9 @@ pub struct Config {
     pub standard: bool,
     /// How the lines of a paragraph sit while you write.
     pub align: Align,
+    /// The size of the whole interface, in percent (per computer: a laptop
+    /// and a big screen want different sizes).
+    pub ui_scale: u32,
 }
 
 /// Text alignment while writing (only the look: the file stays the same).
@@ -203,6 +210,7 @@ impl Default for Config {
             last_backup: None,
             align: Align::Left,
             standard: false,
+            ui_scale: 100,
         }
     }
 }
@@ -297,6 +305,7 @@ impl Config {
                 "device" => c.device = value.to_string(),
                 "typing" => c.standard = value.eq_ignore_ascii_case("standard"),
                 "align" => c.align = Align::parse(value).unwrap_or_default(),
+                "ui_scale" => c.ui_scale = value.trim_end_matches('%').trim().parse().unwrap_or(100).clamp(UI_SCALE_MIN, UI_SCALE_MAX),
                 "backup" => c.backup = path(),
                 "last_backup" => {
                     c.last_backup = value.split_once(' ').and_then(|(t, b)| Some((t.parse().ok()?, PathBuf::from(b))));
@@ -315,6 +324,7 @@ impl Config {
         format!(
             "# PipeTales settings (also changed from the Settings button in the tree)\nbook = {}\nfile = {}\nline = {}\n\
              col = {}\ngoal = {}\n# vim or standard (like Word)\ntyping = {}\n# left, center or justify (both edges straight, like a book)\nalign = {}\ntheme = {}\ntypeface = {}\nfont_size = {}\nline_spacing = {}\nwidth = {}\n\
+             # the whole interface, in percent ({UI_SCALE_MIN}–{UI_SCALE_MAX}; also Ctrl+= / Ctrl+- / Ctrl+0)\nui_scale = {}\n\
              # font = /path/to/font.ttf  (empty = the typeface above)\nfont = {}\n\
              # this computer's name (shown in the history of a scene)\ndevice = {}\n\
              # the book is copied into this folder on every close and on Space b\nbackup = {}\nlast_backup = {}\n",
@@ -330,6 +340,7 @@ impl Config {
             self.font_size,
             self.line_spacing,
             self.width,
+            self.ui_scale,
             p(&self.font),
             self.device,
             p(&self.backup),
@@ -487,6 +498,7 @@ mod tests {
             last_backup: Some((1_800_000_000, PathBuf::from("/home/x/Knjiga"))),
             standard: true,
             align: Align::Justify,
+            ui_scale: 125,
         };
         assert_eq!(Config::parse(&c.to_text()), c);
         assert_eq!(Config::parse("garbage\ngoal = x"), Config { device: computer_name(), ..Config::default() });

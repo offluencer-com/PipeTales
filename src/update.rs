@@ -64,7 +64,7 @@ impl Updater {
         match &self.state {
             State::Idle => "update".into(),
             State::Checking => "checking…".into(),
-            State::UpToDate => "up to date ✓".into(),
+            State::UpToDate => "up to date".into(),
             State::Available { version, .. } => format!("install {version}"),
             State::Installing => "installing…".into(),
             State::Installed(_) => "restart…".into(),

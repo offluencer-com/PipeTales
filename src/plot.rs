@@ -62,6 +62,8 @@ pub struct Scene {
     pub chapter: usize,
     pub meta: SceneMeta,
     pub words: usize,
+    /// Tasks done and all tasks in the scene's notes (Ctrl+N), if any.
+    pub tasks: Option<(usize, usize)>,
 }
 
 pub struct Chapter {
@@ -201,6 +203,9 @@ enum Hit {
     TlCard(usize),
     TlMark(usize),
     PathToggle,
+    /// The search button / field, and its ×.
+    Filter,
+    FilterClear,
 }
 
 pub enum BoardEvent {
@@ -248,6 +253,10 @@ pub struct Board {
     pw: f32,
     /// Folded chapters, by title (the app keeps them while it runs).
     pub collapsed: HashSet<String>,
+    /// Only the scenes with these words are shown (`/`, or the search
+    /// button), and the field while it is being typed.
+    filter: String,
+    filtering: Option<LineInput>,
     /// The folds changed (the app takes a copy).
     pub folds_changed: bool,
     /// The scene asked for when loading was found (its chapter stays open).
@@ -349,7 +358,8 @@ impl Board {
             let first = scenes.len();
             for path in files {
                 let words = words.get(&path).copied().unwrap_or_else(|| count_words(&fs::read_to_string(&path).unwrap_or_default()));
-                scenes.push(Scene { name: project::display_name(&path, false), chapter: c, meta: meta::load(&path), words, path });
+                let tasks = crate::notes::tasks(&path);
+                scenes.push(Scene { name: project::display_name(&path, false), chapter: c, meta: meta::load(&path), words, tasks, path });
             }
             chapters.push(Chapter { title, first, len: scenes.len() - first });
         }
@@ -378,6 +388,8 @@ impl Board {
             w: [SCENE_W, POV_W, STATUS_W],
             pw: PLOT_W,
             collapsed: HashSet::new(),
+            filter: String::new(),
+            filtering: None,
             folds_changed: false,
             picked: false,
             marks: plots::load_marks(&book.root),
@@ -415,6 +427,44 @@ impl Board {
         self.relayout();
     }
 
+    /// Does scene `s` have every word of the filter (in its name, point of
+    /// view, status, summary, time or plot lines)?
+    fn matches(&self, s: usize) -> bool {
+        if self.filter.trim().is_empty() {
+            return true;
+        }
+        let Some(sc) = self.scenes.get(s) else { return false };
+        let m = &sc.meta;
+        let mut hay = format!("{} {} {} {} {}", sc.name, m.pov, m.status.name(), m.summary, m.when);
+        for t in &m.threads {
+            hay.push(' ');
+            hay.push_str(&t.plot);
+            hay.push(' ');
+            hay.push_str(&t.note);
+            hay.push(' ');
+            hay.push_str(t.role.name());
+        }
+        let hay = hay.to_lowercase();
+        self.filter.to_lowercase().split_whitespace().all(|w| hay.contains(w))
+    }
+
+    /// How many scenes the filter shows.
+    fn shown(&self) -> usize {
+        (0..self.scenes.len()).filter(|&s| self.matches(s)).count()
+    }
+
+    fn set_filter(&mut self, text: &str) {
+        self.filter = text.to_string();
+        self.relayout();
+        // the selection moves to a scene that is shown
+        if !self.matches(self.row)
+            && let Some(&s) = self.stops().first()
+        {
+            self.row = s;
+        }
+        self.follow = true;
+    }
+
     /// True when scene `s` is hidden in a folded chapter.
     fn folded(&self, s: usize) -> bool {
         self.scenes.get(s).is_some_and(|sc| self.collapsed.contains(&self.chapters[sc.chapter].title))
@@ -424,17 +474,26 @@ impl Board {
     fn stops(&self) -> Vec<usize> {
         let mut out = Vec::new();
         for ch in self.chapters.iter().filter(|ch| ch.len > 0) {
+            let shown: Vec<usize> = (ch.first..ch.first + ch.len).filter(|&s| self.matches(s)).collect();
+            if shown.is_empty() {
+                continue;
+            }
             if self.collapsed.contains(&ch.title) {
-                out.push(ch.first);
+                out.push(shown[0]);
             } else {
-                out.extend(ch.first..ch.first + ch.len);
+                out.extend(shown);
             }
         }
         out
     }
 
     fn stop_of(&self, s: usize) -> usize {
-        if self.folded(s) { self.chapters[self.scenes[s].chapter].first } else { s }
+        if self.folded(s) {
+            let ch = &self.chapters[self.scenes[s].chapter];
+            (ch.first..ch.first + ch.len).find(|&x| self.matches(x)).unwrap_or(ch.first)
+        } else {
+            s
+        }
     }
 
     /// Moves the selection `by` stops (j: 1, k: -1).
@@ -507,17 +566,25 @@ impl Board {
     fn relayout(&mut self) {
         self.layout.clear();
         let mut y = 0.0;
+        let filtered = !self.filter.trim().is_empty();
+        let mut layout = Vec::new();
         for (c, ch) in self.chapters.iter().enumerate() {
-            self.layout.push((y, Row::Chapter(c)));
+            let shown: Vec<usize> = (ch.first..ch.first + ch.len).filter(|&s| self.matches(s)).collect();
+            // with a filter, a chapter shows only when some of its scenes do
+            if filtered && shown.is_empty() {
+                continue;
+            }
+            layout.push((y, Row::Chapter(c)));
             y += CHAPTER_H;
             if self.collapsed.contains(&ch.title) {
                 continue;
             }
-            for s in ch.first..ch.first + ch.len {
-                self.layout.push((y, Row::Scene(s)));
+            for s in shown {
+                layout.push((y, Row::Scene(s)));
                 y += ROW_H;
             }
         }
+        self.layout = layout;
         self.height = y;
         self.check();
         self.row = self.row.min(self.scenes.len().saturating_sub(1));
@@ -570,12 +637,16 @@ impl Board {
 
     /// True when Space would start a shortcut (nothing typed, no menu open).
     pub fn is_idle(&self) -> bool {
-        self.edit.is_none() && self.menu.is_none() && self.pending.is_empty()
+        self.edit.is_none() && self.menu.is_none() && self.pending.is_empty() && self.filtering.is_none()
     }
 
     pub fn paste(&mut self, s: &str) {
         if let Some(e) = self.edit.as_mut() {
             e.input.paste(s);
+        } else if let Some(f) = self.filtering.as_mut() {
+            f.paste(s);
+            let text = f.text.clone();
+            self.set_filter(&text);
         }
     }
 
@@ -1067,10 +1138,33 @@ impl Board {
             }
             return Vec::new();
         }
+        if let Some(f) = self.filtering.as_mut() {
+            match f.handle(k) {
+                InputResult::Pending => {
+                    let text = f.text.clone();
+                    self.set_filter(&text);
+                }
+                InputResult::Done(_) => self.filtering = None,
+                InputResult::Cancel => {
+                    self.filtering = None;
+                    self.set_filter("");
+                }
+            }
+            return Vec::new();
+        }
+        // Esc first takes the filter away, then closes the page
+        if k.key == Key::Esc && !self.filter.is_empty() && self.view != View::Timeline {
+            self.set_filter("");
+            return Vec::new();
+        }
         if k.ctrl {
             if k.key == Key::Char('z') {
                 return self.undo();
             }
+            return Vec::new();
+        }
+        if k.key == Key::Char('/') && self.view != View::Timeline && self.edit.is_none() {
+            self.filtering = Some(LineInput::new("", &self.filter));
             return Vec::new();
         }
         let c = match k.key {
@@ -1346,13 +1440,26 @@ impl Board {
             return self.finish_edit(e.what, e.input.text);
         }
         self.follow = false;
-        let Some(hit) = self.hit(pos) else { return Vec::new() };
+        let hit = self.hit(pos);
+        if self.filtering.is_some() && hit != Some(Hit::Filter) {
+            self.filtering = None;
+        }
+        let Some(hit) = hit else { return Vec::new() };
         match hit {
             Hit::Tab(v) => {
                 self.view = v;
                 self.follow = true;
             }
             Hit::TlCard(_) | Hit::TlMark(_) | Hit::PathToggle => return self.tl_click(hit, double),
+            Hit::Filter => {
+                if self.filtering.is_none() {
+                    self.filtering = Some(LineInput::new("", &self.filter));
+                }
+            }
+            Hit::FilterClear => {
+                self.filtering = None;
+                self.set_filter("");
+            }
             Hit::Chapter(c) => {
                 let on = !self.collapsed.contains(&self.chapters[c].title);
                 if self.chapters[c].len > 0 {
@@ -1534,6 +1641,36 @@ impl Board {
             self.hits.push((r, Hit::Tab(v)));
             tx = r.right() + 2.0;
         }
+        // the filter: a search button, or the field with what is looked for
+        if self.view != View::Timeline {
+            tx += 8.0;
+            let active = self.filtering.is_some() || !self.filter.is_empty();
+            let w = if active { 210.0 } else { 30.0 };
+            let r = Rect::from_min_size(pos2(tx, y - 13.0), vec2(w, 26.0));
+            let hot = self.hover.is_some_and(|p| r.contains(p));
+            if active {
+                painter.rect(r, 13.0, t.bg, Stroke::new(1.0, if self.filtering.is_some() { t.accent.gamma_multiply(0.7) } else { t.row }), StrokeKind::Inside);
+            } else if hot {
+                painter.rect_filled(r, 13.0, t.panel);
+            }
+            let icon_font = FontId::new(13.0, eframe::egui::FontFamily::Name(crate::tree::ICONS.into()));
+            painter.text(pos2(r.left() + 15.0, r.center().y), Align2::CENTER_CENTER, crate::icons::SEARCH.to_string(), icon_font.clone(), if active || hot { t.text } else { t.faint });
+            if active {
+                let field = Rect::from_min_max(pos2(r.left() + 28.0, r.top()), pos2(r.right() - 26.0, r.bottom()));
+                match &self.filtering {
+                    Some(f) => f.draw_in(painter, field, 13.5),
+                    None => {
+                        let g = Self::fit(painter, &self.filter, 13.5, t.text, field.width());
+                        painter.galley(pos2(field.left(), field.center().y - g.size().y / 2.0), g, t.text);
+                    }
+                }
+                let x = Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(20.0, 20.0));
+                painter.text(x.center(), Align2::CENTER_CENTER, crate::icons::X.to_string(), icon_font, t.faint);
+                self.hits.push((x, Hit::FilterClear));
+            }
+            self.hits.push((r, Hit::Filter));
+            tx = r.right();
+        }
         let title = Rect::from_min_max(title.min, pos2(tx, title.max.y));
         let words: usize = self.scenes.iter().map(|s| s.words).sum();
         let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
@@ -1546,6 +1683,8 @@ impl Board {
             }
             parts.push(plural(branches, "branch", "branches"));
             parts.join(" · ")
+        } else if !self.filter.trim().is_empty() {
+            format!("{} of {}", self.shown(), plural(self.scenes.len(), "scene", "scenes"))
         } else {
             format!(
                 "{} · {} · {} · {words} words",
@@ -1872,10 +2011,20 @@ impl Board {
         let sc = status_color(scene.meta.status);
         let lx = r.left() + INDENT;
         rows.rect_filled(Rect::from_min_size(pos2(lx + 2.0, r.top() + 10.0), vec2(3.0, ROW_H - 20.0)), 1.5, sc);
-        let name = Self::fit(painter, &scene.name, 14.5, t.text, scene_w - INDENT - 24.0);
+        // the tasks of its notes, at the right of the name ("1/3", green when all done)
+        let tasks = scene.tasks.map(|(done, all)| {
+            let c = if done == all { t.green.gamma_multiply(0.8) } else { t.faint };
+            painter.layout_no_wrap(format!("{done}/{all}"), FontId::proportional(11.5), c)
+        });
+        let tasks_w = tasks.as_ref().map_or(0.0, |g| g.size().x + 8.0);
+        let name = Self::fit(painter, &scene.name, 14.5, t.text, scene_w - INDENT - 24.0 - tasks_w);
         let has_summary = !scene.meta.summary.is_empty();
         let ny = if has_summary { r.top() + 5.0 } else { r.center().y - name.size().y / 2.0 };
+        let name_h = name.size().y;
         rows.galley(pos2(lx + 12.0, ny), name, t.text);
+        if let Some(g) = tasks {
+            rows.galley(pos2(r.right() - 10.0 - g.size().x, ny + (name_h - g.size().y) / 2.0 + 1.0), g, t.faint);
+        }
         if has_summary {
             let g = Self::fit(painter, &scene.meta.summary, 12.0, t.faint, scene_w - INDENT - 24.0);
             rows.galley(pos2(lx + 12.0, r.top() + 25.0), g, t.faint);

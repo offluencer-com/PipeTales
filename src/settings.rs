@@ -54,9 +54,10 @@ pub fn apply_fonts(ctx: &egui::Context, config: &Config) {
     }
     fonts.families.insert(FontFamily::Proportional, family.clone());
     fonts.families.insert(FontFamily::Monospace, family);
-    // icons of the tree (Lucide, 12 icons, 5 KB)
+    // icons (a part of Lucide, see icons.rs, 39 KB) and the pipe of the logo
     fonts.font_data.insert(crate::tree::ICONS.into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/LucideIcons.ttf"))));
-    fonts.families.insert(FontFamily::Name(crate::tree::ICONS.into()), vec![crate::tree::ICONS.into()]);
+    fonts.font_data.insert("pipe".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/Pipe.ttf"))));
+    fonts.families.insert(FontFamily::Name(crate::tree::ICONS.into()), vec![crate::tree::ICONS.into(), "pipe".into()]);
     ctx.set_fonts(fonts);
 }
 
@@ -84,6 +85,8 @@ pub enum Choice {
     Width,
     /// Left, center or justify.
     Align,
+    /// The size of the whole interface.
+    UiScale,
 }
 
 /// What a change needs redone.
@@ -106,6 +109,19 @@ pub fn describe(choice: Choice, c: &Config) -> (&'static str, String) {
         Choice::Spacing => ("Line spacing", format!("{:.2}{}", c.line_spacing, default(c.line_spacing == DEFAULT_LINE_SPACING))),
         Choice::Width => ("Text width", format!("{}{}", c.width, default(c.width == DEFAULT_WIDTH))),
         Choice::Align => ("Alignment", format!("{}{}", c.align.name(), default(c.align == Align::Left))),
+        Choice::UiScale => ("Interface size", format!("{}%{}", c.ui_scale, default(c.ui_scale == 100))),
+    }
+}
+
+/// The interface sizes offered (Ctrl+= and Ctrl+- go through them).
+pub const UI_SCALES: [u32; 9] = [90, 100, 110, 125, 140, 150, 175, 190, 200];
+
+/// One interface size up or down (0 = back to 100%).
+pub fn scale_step(now: u32, step: i32) -> u32 {
+    match step {
+        0 => 100,
+        s if s > 0 => UI_SCALES.iter().copied().find(|v| *v > now).unwrap_or(stats::UI_SCALE_MAX),
+        _ => UI_SCALES.iter().rev().copied().find(|v| *v < now).unwrap_or(stats::UI_SCALE_MIN),
     }
 }
 
@@ -152,6 +168,7 @@ pub fn step(choice: Choice, step: i32, c: &mut Config) -> Option<Redo> {
             let now = Align::ALL.iter().position(|a| *a == c.align).unwrap_or(0);
             c.align = if step == 0 { Align::Left } else { Align::ALL[cycle(now, Align::ALL.len())] };
         }
+        Choice::UiScale => c.ui_scale = scale_step(c.ui_scale, step),
     }
     saved(before, c)
 }
@@ -182,6 +199,14 @@ pub fn options(choice: Choice, c: &Config) -> (Vec<String>, Option<usize>) {
         Choice::Spacing => numbers((20..=50).map(|v| v as f32 / 20.0).collect(), c.line_spacing, 2),
         Choice::Width => numbers((10..=35).map(|v| v as f32 * 40.0).collect(), c.width, 0),
         Choice::Align => (Align::ALL.iter().map(|a| a.name().to_string()).collect(), Align::ALL.iter().position(|a| *a == c.align)),
+        Choice::UiScale => {
+            let mut list = UI_SCALES.to_vec();
+            if !list.contains(&c.ui_scale) {
+                list.push(c.ui_scale);
+                list.sort();
+            }
+            (list.iter().map(|v| format!("{v}%")).collect(), list.iter().position(|v| *v == c.ui_scale))
+        }
     }
 }
 
@@ -201,6 +226,7 @@ pub fn choose(choice: Choice, value: &str, c: &mut Config) -> Option<Redo> {
         Choice::Spacing => c.line_spacing = number?.clamp(1.0, 2.5),
         Choice::Width => c.width = number?.clamp(400.0, 1400.0),
         Choice::Align => c.align = Align::parse(value)?,
+        Choice::UiScale => c.ui_scale = value.trim_end_matches('%').parse::<u32>().ok()?.clamp(stats::UI_SCALE_MIN, stats::UI_SCALE_MAX),
     }
     saved(before, c)
 }
@@ -217,6 +243,7 @@ pub fn reset_page(c: &mut Config) -> Option<Redo> {
     c.line_spacing = d.line_spacing;
     c.width = d.width;
     c.align = d.align;
+    c.ui_scale = d.ui_scale;
     saved(before, c)
 }
 
@@ -258,6 +285,21 @@ mod tests {
     fn isolated() -> Config {
         crate::stats::use_temp_config_dir();
         Config::default()
+    }
+
+    #[test]
+    fn the_interface_size_steps_and_stays_in_range() {
+        assert_eq!(scale_step(100, 1), 110);
+        assert_eq!(scale_step(110, -1), 100);
+        assert_eq!(scale_step(200, 1), 200);
+        assert_eq!(scale_step(90, -1), 90);
+        assert_eq!(scale_step(133, 1), 140, "a typed size goes to the next one offered");
+        assert_eq!(scale_step(175, 0), 100);
+        let mut c = isolated();
+        assert_eq!(choose(Choice::UiScale, "150%", &mut c), Some(Redo::default()));
+        assert_eq!(c.ui_scale, 150);
+        assert_eq!(options(Choice::UiScale, &c).1, Some(UI_SCALES.iter().position(|v| *v == 150).unwrap()));
+        assert_eq!(crate::stats::Config::parse("ui_scale = 500%").ui_scale, 200);
     }
 
     #[test]

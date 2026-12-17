@@ -1,7 +1,8 @@
-//! Focus while writing: after a while of steady typing, everything around
-//! the text (the tree, its buttons, the word counter) fades away, so only the
-//! page is left. The text itself never moves. Moving the mouse, or Esc,
-//! brings it all back.
+//! Focus while writing. The panels over the page (the tree, unpinned
+//! notes) step back as soon as you type in the text; after a while of
+//! steady typing the rest around it (the word counter, the backup sign)
+//! fades too, so only the page is left. The text itself never moves.
+//! Moving the mouse, or Esc, brings it all back.
 //!
 //! This is only the clock; the app tells it when you type and when to wake,
 //! and asks how far faded the surroundings are.
@@ -23,6 +24,8 @@ fn after() -> Duration {
 pub const PAUSE: Duration = Duration::from_secs(10);
 /// How long the fading takes.
 pub const FADE: Duration = Duration::from_millis(800);
+/// How quickly the panels step back once you type.
+pub const PANELS_FADE: Duration = Duration::from_millis(350);
 
 #[derive(Default)]
 pub struct Focus {
@@ -31,6 +34,8 @@ pub struct Focus {
     last_typed: Option<Instant>,
     /// When the surroundings started to fade.
     hidden_at: Option<Instant>,
+    /// When the panels started to step back (the first key typed).
+    panels_at: Option<Instant>,
 }
 
 impl Focus {
@@ -41,6 +46,9 @@ impl Focus {
             self.typing_since = Some(now);
         }
         self.last_typed = Some(now);
+        if self.panels_at.is_none() {
+            self.panels_at = Some(now);
+        }
         if self.hidden_at.is_none()
             && let Some(since) = self.typing_since
             && now.saturating_duration_since(since) >= after()
@@ -62,10 +70,19 @@ impl Focus {
         }
     }
 
+    /// 0 = the panels are shown, 1 = they have stepped back.
+    pub fn panels(&self, now: Instant) -> f32 {
+        match self.panels_at {
+            None => 0.0,
+            Some(t) => (now.saturating_duration_since(t).as_secs_f32() / PANELS_FADE.as_secs_f32()).min(1.0),
+        }
+    }
+
     /// Still fading (the app keeps drawing until it is done).
     pub fn fading(&self, now: Instant) -> bool {
         let a = self.amount(now);
-        a > 0.0 && a < 1.0
+        let p = self.panels(now);
+        (a > 0.0 && a < 1.0) || (p > 0.0 && p < 1.0)
     }
 
     #[cfg(test)]
@@ -108,6 +125,19 @@ mod tests {
         // more typing changes nothing
         f.typed(later + secs(1.0));
         assert_eq!(f.amount(later + secs(1.0)), 1.0);
+    }
+
+    #[test]
+    fn the_panels_step_back_at_the_first_key() {
+        let t0 = Instant::now();
+        let mut f = Focus::default();
+        assert_eq!(f.panels(t0), 0.0);
+        f.typed(t0);
+        assert!(f.fading(t0 + secs(0.1)));
+        assert_eq!(f.panels(t0 + PANELS_FADE + secs(0.05)), 1.0, "gone at once");
+        assert_eq!(f.amount(t0 + secs(1.0)), 0.0, "the counter waits for steady typing");
+        f.wake();
+        assert_eq!(f.panels(t0 + secs(2.0)), 0.0, "the mouse brings them back");
     }
 
     #[test]

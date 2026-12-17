@@ -644,11 +644,14 @@ pub fn move_to(book: &Book, path: &Path, dir: &Path, index: usize) -> Result<Pat
 /// A scene's hidden notes file (plot lines, summary…) goes where the scene
 /// went. Best effort: the scene itself has already moved.
 fn carry_notes(from: &Path, to: &Path, copy: bool) {
-    let (old, new) = (crate::meta::sidecar(from), crate::meta::sidecar(to));
-    if old == new || !old.is_file() {
-        return;
+    // the plot notes and the scene's own notes
+    for sidecar in [crate::meta::sidecar, crate::notes::sidecar] {
+        let (old, new) = (sidecar(from), sidecar(to));
+        if old == new || !old.is_file() {
+            continue;
+        }
+        let _ = if copy { fs::copy(&old, &new).map(|_| ()) } else { move_path(&old, &new).map_err(io::Error::other) };
     }
-    let _ = if copy { fs::copy(&old, &new).map(|_| ()) } else { move_path(&old, &new).map_err(io::Error::other) };
 }
 
 fn move_path(from: &Path, to: &Path) -> Result<(), String> {

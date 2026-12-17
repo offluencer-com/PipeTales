@@ -45,6 +45,8 @@ pub enum TreeEvent {
     Action(Action),
     /// The map folder was opened: show the map page.
     OpenMap,
+    /// A folder was made: offer it an icon.
+    FolderMade(PathBuf),
 }
 
 /// What the right-click menu and the palette can do to the selected row.
@@ -101,11 +103,17 @@ pub struct Tree {
     rows: Vec<(Rect, usize)>,
     /// The book's title from the last frame (a click opens the book menu).
     pub title_rect: Rect,
+    /// The Plot and Map buttons under the title (last frame), and which of
+    /// the two pages is open (set by the app: 1 plot, 2 map).
+    pub page_rects: [Rect; 2],
+    pub open_page: u8,
     drag: Option<Drag>,
     /// The two buttons of the delete question, from the last frame.
     confirm_rects: (Rect, Rect),
     /// The colours of each scene's plot lines (small dots after its name).
     pub colours: std::collections::HashMap<PathBuf, Vec<Color32>>,
+    /// Folders given an icon of their own (read when the tree is refreshed).
+    custom: std::collections::HashMap<PathBuf, char>,
 }
 
 /// Name of the small icon font (Lucide icons, ISC licence).
@@ -147,9 +155,12 @@ impl Tree {
             pending: String::new(),
             rows: Vec::new(),
             title_rect: Rect::NOTHING,
+            page_rects: [Rect::NOTHING; 2],
+            open_page: 0,
             drag: None,
             confirm_rects: (Rect::NOTHING, Rect::NOTHING),
             colours: Default::default(),
+            custom: Default::default(),
         };
         for dir in [project::CHAPTERS, project::IDEAS, project::WORLDBUILD] {
             t.expanded.insert(book.root.join(dir));
@@ -163,6 +174,7 @@ impl Tree {
         let keep = self.selected_path();
         self.items.clear();
         self.walk(&book.root, 0, true);
+        self.custom = self.items.iter().filter(|i| i.entry.is_dir).filter_map(|i| Some((i.entry.path.clone(), crate::icon_picker::read(&i.entry.path)?))).collect();
         if let Some(p) = keep {
             self.select_path(&p);
         }
@@ -601,6 +613,10 @@ impl Tree {
                     self.refresh(book);
                     self.select_path(&path);
                     ev.push(TreeEvent::Changed);
+                    // a new folder (not a chapter) may get an icon at once
+                    if path.is_dir() && !book.is_chapter(&path) {
+                        ev.push(TreeEvent::FolderMade(path));
+                    }
                 }
                 Err(e) => ev.push(TreeEvent::Message(e)),
             },
@@ -668,8 +684,26 @@ impl Tree {
         self.title_rect = Rect::from_min_max(at, pos2((at.x + size.x).max(chevron_at.x) + 8.0, at.y + title_h)).expand(4.0);
         let sub_y = rect.top() + 14.0 + title_h + 10.0;
         painter.with_clip_rect(rect).text(pos2(rect.left() + 16.0, sub_y), Align2::LEFT_CENTER, subtitle, FontId::proportional(12.5), t.faint);
-        painter.line_segment([pos2(rect.left() + 16.0, sub_y + 16.0), pos2(rect.right() - 16.0, sub_y + 16.0)], Stroke::new(1.0, t.row));
-        let top = sub_y + 26.0;
+        // the pages of the book: Plot and Map
+        let hover = painter.ctx().input(|i| i.pointer.hover_pos());
+        let mut x = rect.left() + 12.0;
+        for (k, (ch, label)) in [(crate::icons::KANBAN, "Plot"), ('\u{e110}', "Map")].into_iter().enumerate() {
+            let g = painter.layout_no_wrap(label.into(), FontId::proportional(14.0), t.text);
+            let r = Rect::from_min_size(pos2(x, sub_y + 14.0), vec2(g.size().x + 40.0, 26.0));
+            let on = self.open_page == k as u8 + 1;
+            let hot = hover.is_some_and(|p| r.contains(p));
+            if on || hot {
+                painter.rect_filled(r, 13.0, if on { t.row } else { t.row.gamma_multiply(0.6) });
+            }
+            let c = if on { t.accent } else if hot { t.text } else { t.faint };
+            painter.text(pos2(r.left() + 16.0, r.center().y), Align2::CENTER_CENTER, ch.to_string(), FontId::new(13.5, FontFamily::Name(ICONS.into())), c);
+            painter.galley(pos2(r.left() + 28.0, r.center().y - g.size().y / 2.0), g, c);
+            self.page_rects[k] = r;
+            x = r.right() + 6.0;
+        }
+        let line_y = sub_y + 50.0;
+        painter.line_segment([pos2(rect.left() + 16.0, line_y), pos2(rect.right() - 16.0, line_y)], Stroke::new(1.0, t.row));
+        let top = line_y + 10.0;
         // (an "add" prompt is a row of its own, under the selected one)
         // (an "add" prompt and the delete buttons take a row of their own)
         let adding = matches!(self.prompt, Some((PromptKind::Add { .. }, _)));
@@ -719,7 +753,9 @@ impl Tree {
             let x = rect.left() + 18.0 + item.depth as f32 * 16.0;
             let cy = y + ROW_H / 2.0;
             let is_open_file = open_file == Some(item.entry.path.as_path());
-            let icon = if item.depth == 0 || item.entry.path.parent() == Some(wb.as_path()) { icon_for(&item.entry) } else { None };
+            let icon = self.custom.get(&item.entry.path).copied().or_else(|| {
+                if item.depth == 0 || item.entry.path.parent() == Some(wb.as_path()) { icon_for(&item.entry) } else { None }
+            });
             if item.entry.is_dir {
                 let open = self.expanded.contains(&item.entry.path);
                 let s = 4.0;
